@@ -17,6 +17,7 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass
+import struct
 
 from capstone.arm import (
     ARM_CC_AL,
@@ -44,6 +45,8 @@ from capstone.arm import (
     ARM_INS_CMN,
     ARM_INS_CMP,
     ARM_INS_EOR,
+    ARM_INS_FCONSTS,
+    ARM_INS_FMSTAT,
     ARM_INS_HINT,
     ARM_INS_LDM,
     ARM_INS_LDMDA,
@@ -86,10 +89,31 @@ from capstone.arm import (
     ARM_INS_UMULL,
     ARM_INS_UXTB,
     ARM_INS_UXTH,
+    ARM_INS_VADD,
+    ARM_INS_VCMP,
+    ARM_INS_VCMPE,
+    ARM_INS_VCVT,
+    ARM_INS_VDIV,
+    ARM_INS_VLDMIA,
+    ARM_INS_VLDR,
+    ARM_INS_VMLA,
+    ARM_INS_VMOV,
+    ARM_INS_VMRS,
+    ARM_INS_VMUL,
+    ARM_INS_VPOP,
+    ARM_INS_VPUSH,
+    ARM_INS_VSTMIA,
+    ARM_INS_VSTR,
+    ARM_INS_VSUB,
+    ARM_OP_FP,
     ARM_OP_IMM,
     ARM_OP_MEM,
     ARM_OP_REG,
+    ARM_REG_APSR_NZCV,
+    ARM_REG_D0,
+    ARM_REG_D15,
     ARM_REG_FP,
+    ARM_REG_FPSCR,
     ARM_REG_IP,
     ARM_REG_LR,
     ARM_REG_PC,
@@ -106,6 +130,8 @@ from capstone.arm import (
     ARM_REG_R10,
     ARM_REG_R11,
     ARM_REG_R12,
+    ARM_REG_S0,
+    ARM_REG_S31,
     ARM_REG_SB,
     ARM_REG_SL,
     ARM_REG_SP,
@@ -290,6 +316,36 @@ static inline uint32_t caronte_sub_flags(CaronteCpu *cpu, uint32_t a, uint32_t b
     cpu->cpsr = cpsr;
     return res;
 }
+static inline float caronte_bits_to_f32(uint32_t bits) {
+    float val;
+    __builtin_memcpy(&val, &bits, 4);
+    return val;
+}
+static inline uint32_t caronte_f32_to_bits(float val) {
+    uint32_t bits;
+    __builtin_memcpy(&bits, &val, 4);
+    return bits;
+}
+static inline uint32_t caronte_f32_to_s32(float val) {
+    // Reglas VFP de ARMv6: NaN->0 y saturación en los extremos de int32_t.
+    if (val != val) return 0u;
+    if (val >= 2147483648.0f) return 0x7FFFFFFFu;
+    if (val <= -2147483648.0f) return 0x80000000u;
+    return (uint32_t)(int32_t)val;
+}
+static inline void caronte_fcmp_flags(CaronteCpu *cpu, float a, float b) {
+    uint32_t fpscr = cpu->fpscr & ~0xF0000000u;
+    if (a != a || b != b) {
+        fpscr |= 0x30000000u; // NaN / no ordenado: C=1, V=1
+    } else if (a == b) {
+        fpscr |= 0x60000000u; // Igual: Z=1, C=1
+    } else if (a < b) {
+        fpscr |= 0x80000000u; // Menor: N=1
+    } else {
+        fpscr |= 0x20000000u; // Mayor: C=1
+    }
+    cpu->fpscr = fpscr;
+}
 """
 
 
@@ -372,6 +428,224 @@ def _unsupported(insn, reason: str) -> UnsupportedInstruction:
     )
 
 
+_VFP_INSN_IDS = frozenset(
+    {
+        ARM_INS_VLDR,
+        ARM_INS_VSTR,
+        ARM_INS_VPUSH,
+        ARM_INS_VPOP,
+        ARM_INS_VLDMIA,
+        ARM_INS_VSTMIA,
+        ARM_INS_VMOV,
+        ARM_INS_FCONSTS,
+        ARM_INS_VCVT,
+        ARM_INS_VADD,
+        ARM_INS_VSUB,
+        ARM_INS_VMUL,
+        ARM_INS_VDIV,
+        ARM_INS_VMLA,
+        ARM_INS_VCMP,
+        ARM_INS_VCMPE,
+        ARM_INS_FMSTAT,
+        ARM_INS_VMRS,
+    }
+)
+
+
+def _s_reg_index(reg_id: int) -> int | None:
+    if ARM_REG_S0 <= reg_id <= ARM_REG_S31:
+        return reg_id - ARM_REG_S0
+    return None
+
+
+def _d_reg_index(reg_id: int) -> int | None:
+    if ARM_REG_D0 <= reg_id <= ARM_REG_D15:
+        return reg_id - ARM_REG_D0
+    return None
+
+
+def _expand_vfp_reg_list(ops) -> list[int] | None:
+    """Expande registros VFP (sN o dN) a índices lineales de cpu->s[0..31]."""
+    indices: list[int] = []
+    for op in ops:
+        if op.type != ARM_OP_REG:
+            return None
+        s_idx = _s_reg_index(op.reg)
+        if s_idx is not None:
+            indices.append(s_idx)
+            continue
+        d_idx = _d_reg_index(op.reg)
+        if d_idx is not None:
+            indices.extend([d_idx * 2, d_idx * 2 + 1])
+            continue
+        return None
+    return indices if indices else None
+
+
+def _translate_vfp_instruction(insn) -> tuple[list[str] | None, UnsupportedInstruction | None]:
+    """Traduce el subconjunto VFPv2 de 32 bits (y cargas/guardados de d0..d15).
+
+    Decisión de diseño: trabajar con los bits crudos de cpu->s[32] y activar
+    -ffp-contract=off al compilar. Efecto práctico: las operaciones f32 y las
+    cargas/copias dN coinciden al bit con la unidad VFP de la 3DS.
+    """
+    ops = insn.operands
+    addr = insn.address
+
+    if insn.id in (ARM_INS_VLDR, ARM_INS_VSTR):
+        if len(ops) != 2 or ops[0].type != ARM_OP_REG or ops[1].type != ARM_OP_MEM:
+            return None, _unsupported(insn, "forma de vldr/vstr no soportada")
+        mem_op = ops[1].mem
+        base_expr = _reg_expr(mem_op.base, addr)
+        if base_expr is None or mem_op.index:
+            return None, _unsupported(insn, "dirección de vldr/vstr no soportada")
+        s_idx = _s_reg_index(ops[0].reg)
+        d_idx = _d_reg_index(ops[0].reg)
+        if s_idx is None and d_idx is None:
+            return None, _unsupported(insn, "registro VFP de vldr/vstr no soportado")
+        addr_line = f"uint32_t _addr = {base_expr} + ({mem_op.disp}u);"
+        if s_idx is not None:
+            if insn.id == ARM_INS_VLDR:
+                return [addr_line, f"cpu->s[{s_idx}] = caronte_read_u32(mem, mem_base, _addr);"], None
+            return [addr_line, f"caronte_write_u32(mem, mem_base, _addr, cpu->s[{s_idx}]);"], None
+        lo, hi = d_idx * 2, d_idx * 2 + 1
+        if insn.id == ARM_INS_VLDR:
+            return [
+                addr_line,
+                f"cpu->s[{lo}] = caronte_read_u32(mem, mem_base, _addr);",
+                f"cpu->s[{hi}] = caronte_read_u32(mem, mem_base, _addr + 4u);",
+            ], None
+        return [
+            addr_line,
+            f"caronte_write_u32(mem, mem_base, _addr, cpu->s[{lo}]);",
+            f"caronte_write_u32(mem, mem_base, _addr + 4u, cpu->s[{hi}]);",
+        ], None
+
+    if insn.id in (ARM_INS_VPUSH, ARM_INS_VPOP):
+        s_indices = _expand_vfp_reg_list(ops)
+        if s_indices is None:
+            return None, _unsupported(insn, "lista de registros vpush/vpop no soportada")
+        byte_count = 4 * len(s_indices)
+        if insn.id == ARM_INS_VPUSH:
+            lines = [f"uint32_t _sp = cpu->r[13] - {byte_count}u;"]
+            for slot, s_idx in enumerate(s_indices):
+                lines.append(f"caronte_write_u32(mem, mem_base, _sp + {slot * 4}u, cpu->s[{s_idx}]);")
+            lines.append("cpu->r[13] = _sp;")
+            return lines, None
+        lines = ["uint32_t _sp = cpu->r[13];"]
+        for slot, s_idx in enumerate(s_indices):
+            lines.append(f"cpu->s[{s_idx}] = caronte_read_u32(mem, mem_base, _sp + {slot * 4}u);")
+        lines.append(f"cpu->r[13] = _sp + {byte_count}u;")
+        return lines, None
+
+    if insn.id in (ARM_INS_VLDMIA, ARM_INS_VSTMIA):
+        if len(ops) < 2 or ops[0].type != ARM_OP_REG:
+            return None, _unsupported(insn, "forma de vldmia/vstmia no soportada")
+        base_idx = _REG_TO_INDEX.get(ops[0].reg)
+        s_indices = _expand_vfp_reg_list(ops[1:])
+        if base_idx is None or base_idx == 15 or s_indices is None:
+            return None, _unsupported(insn, "operandos de vldmia/vstmia no soportados")
+        lines = [f"uint32_t _base = cpu->r[{base_idx}];"]
+        for slot, s_idx in enumerate(s_indices):
+            if insn.id == ARM_INS_VLDMIA:
+                lines.append(f"cpu->s[{s_idx}] = caronte_read_u32(mem, mem_base, _base + {slot * 4}u);")
+            else:
+                lines.append(f"caronte_write_u32(mem, mem_base, _base + {slot * 4}u, cpu->s[{s_idx}]);")
+        if insn.writeback:
+            lines.append(f"cpu->r[{base_idx}] = _base + {4 * len(s_indices)}u;")
+        return lines, None
+
+    if insn.id == ARM_INS_FCONSTS:
+        if len(ops) == 2 and ops[0].type == ARM_OP_REG and ops[1].type == ARM_OP_FP:
+            s_idx = _s_reg_index(ops[0].reg)
+            if s_idx is not None:
+                bits = struct.unpack("<I", struct.pack("<f", ops[1].fp))[0]
+                return [f"cpu->s[{s_idx}] = 0x{bits:08X}u;"], None
+        return None, _unsupported(insn, "constante VFP no soportada")
+
+    if insn.id == ARM_INS_VMOV:
+        if len(ops) == 2 and ops[0].type == ARM_OP_REG and ops[1].type == ARM_OP_REG:
+            dst_s, src_s = _s_reg_index(ops[0].reg), _s_reg_index(ops[1].reg)
+            dst_r, src_r = _REG_TO_INDEX.get(ops[0].reg), _REG_TO_INDEX.get(ops[1].reg)
+            dst_d, src_d = _d_reg_index(ops[0].reg), _d_reg_index(ops[1].reg)
+            if dst_s is not None and src_s is not None:
+                return [f"cpu->s[{dst_s}] = cpu->s[{src_s}];"], None
+            if dst_s is not None and src_r is not None and src_r != 15:
+                return [f"cpu->s[{dst_s}] = cpu->r[{src_r}];"], None
+            if dst_r is not None and dst_r != 15 and src_s is not None:
+                return [f"cpu->r[{dst_r}] = cpu->s[{src_s}];"], None
+            if dst_d is not None and src_d is not None:
+                return [
+                    f"cpu->s[{dst_d * 2}] = cpu->s[{src_d * 2}];",
+                    f"cpu->s[{dst_d * 2 + 1}] = cpu->s[{src_d * 2 + 1}];",
+                ], None
+        return None, _unsupported(insn, "variante de vmov no soportada")
+
+    if insn.id == ARM_INS_VCVT:
+        if len(ops) == 2 and ops[0].type == ARM_OP_REG and ops[1].type == ARM_OP_REG:
+            dst_s, src_s = _s_reg_index(ops[0].reg), _s_reg_index(ops[1].reg)
+            if dst_s is not None and src_s is not None:
+                if ".f32.s32" in insn.mnemonic:
+                    return [
+                        f"float _f = (float)(int32_t)cpu->s[{src_s}];",
+                        f"cpu->s[{dst_s}] = caronte_f32_to_bits(_f);",
+                    ], None
+                if ".s32.f32" in insn.mnemonic:
+                    return [
+                        f"float _f = caronte_bits_to_f32(cpu->s[{src_s}]);",
+                        f"cpu->s[{dst_s}] = caronte_f32_to_s32(_f);",
+                    ], None
+        return None, _unsupported(insn, f"conversión '{insn.mnemonic}' aún no soportada")
+
+    if insn.id in (ARM_INS_VADD, ARM_INS_VSUB, ARM_INS_VMUL, ARM_INS_VDIV, ARM_INS_VMLA):
+        if ".f32" in insn.mnemonic and len(ops) == 3 and all(op.type == ARM_OP_REG for op in ops):
+            sd, sn, sm = _s_reg_index(ops[0].reg), _s_reg_index(ops[1].reg), _s_reg_index(ops[2].reg)
+            if sd is not None and sn is not None and sm is not None:
+                a = f"caronte_bits_to_f32(cpu->s[{sn}])"
+                b = f"caronte_bits_to_f32(cpu->s[{sm}])"
+                if insn.id == ARM_INS_VMLA:
+                    acc = f"caronte_bits_to_f32(cpu->s[{sd}])"
+                    # En ARMv6 VFPv2, vmla.f32 suma el producto sin fusión FMA.
+                    expr = f"({acc} + ({a} * {b}))"
+                else:
+                    op_char = {
+                        ARM_INS_VADD: "+",
+                        ARM_INS_VSUB: "-",
+                        ARM_INS_VMUL: "*",
+                        ARM_INS_VDIV: "/",
+                    }[insn.id]
+                    expr = f"({a} {op_char} {b})"
+                return [f"cpu->s[{sd}] = caronte_f32_to_bits({expr});"], None
+        return None, _unsupported(insn, f"operación '{insn.mnemonic}' aún no soportada")
+
+    if insn.id in (ARM_INS_VCMP, ARM_INS_VCMPE):
+        if ".f32" in insn.mnemonic and len(ops) == 2 and ops[0].type == ARM_OP_REG:
+            sd = _s_reg_index(ops[0].reg)
+            if sd is not None:
+                left = f"caronte_bits_to_f32(cpu->s[{sd}])"
+                if ops[1].type == ARM_OP_REG:
+                    sm = _s_reg_index(ops[1].reg)
+                    if sm is not None:
+                        return [f"caronte_fcmp_flags(cpu, {left}, caronte_bits_to_f32(cpu->s[{sm}]));"], None
+                elif (ops[1].type == ARM_OP_IMM and ops[1].imm == 0) or (
+                    ops[1].type == ARM_OP_FP and ops[1].fp == 0.0
+                ):
+                    return [f"caronte_fcmp_flags(cpu, {left}, 0.0f);"], None
+        return None, _unsupported(insn, f"comparación '{insn.mnemonic}' aún no soportada")
+
+    if insn.id == ARM_INS_FMSTAT or (
+        insn.id == ARM_INS_VMRS
+        and len(ops) == 2
+        and ops[0].type == ARM_OP_REG
+        and ops[0].reg == ARM_REG_APSR_NZCV
+        and ops[1].type == ARM_OP_REG
+        and ops[1].reg == ARM_REG_FPSCR
+    ):
+        return ["cpu->cpsr = (cpu->cpsr & ~0xF0000000u) | (cpu->fpscr & 0xF0000000u);"], None
+
+    return None, _unsupported(insn, f"instrucción VFP '{insn.mnemonic}' aún no soportada")
+
+
 def _translate_instruction(
     insn,
     func_start: int,
@@ -380,6 +654,9 @@ def _translate_instruction(
 ) -> tuple[list[str] | None, UnsupportedInstruction | None]:
     ops = insn.operands
     addr = insn.address
+
+    if insn.id in _VFP_INSN_IDS:
+        return _translate_vfp_instruction(insn)
 
     if insn.id == ARM_INS_NOP or (insn.id == ARM_INS_HINT and insn.mnemonic == "nop"):
         # En ARMv6, 0xE320F000 se decodifica como ARM_INS_HINT con mnemonic 'nop'.

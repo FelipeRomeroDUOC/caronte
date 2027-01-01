@@ -154,3 +154,51 @@ def test_saves_and_loads_snapshot_as_json_and_bin(tmp_path: Path) -> None:
 
     reloaded = load_snapshot(json_path)
     assert reloaded == original
+
+
+def test_verifies_vfp_registers_and_fpscr_in_unicorn() -> None:
+    import struct
+
+    def f32_bits(value: float) -> int:
+        return struct.unpack("<I", struct.pack("<f", value))[0]
+
+    # ARMv6 VFP: vadd.f32 s0, s1, s2 ; bx lr
+    code = bytes.fromhex("81 0A 30 EE  1E FF 2F E1")
+    s_init = [0] * 32
+    s_init[1] = f32_bits(1.5)
+    s_init[2] = f32_bits(2.25)
+    snapshot = Snapshot(
+        mode="arm",
+        start_address=0x00100000,
+        initial_cpu=CpuState(regs=(0,) * 16, s=tuple(s_init)),
+        mem_base=0x00100000,
+        initial_mem=code.ljust(0x1000, b"\x00"),
+    )
+
+    good_c = """
+    #include <string.h>
+    void caronte_fn(CaronteCpu *cpu, uint8_t *mem, uint32_t b, uint32_t s) {
+        (void)mem; (void)b; (void)s;
+        float a, c, res;
+        memcpy(&a, &cpu->s[1], 4);
+        memcpy(&c, &cpu->s[2], 4);
+        res = a + c;
+        memcpy(&cpu->s[0], &res, 4);
+    }
+    """
+    assert verify_candidate(snapshot, good_c, check_flags=True).passed is True
+
+    bad_c = """
+    #include <string.h>
+    void caronte_fn(CaronteCpu *cpu, uint8_t *mem, uint32_t b, uint32_t s) {
+        (void)mem; (void)b; (void)s;
+        float wrong = 4.0f;
+        memcpy(&cpu->s[0], &wrong, 4);
+    }
+    """
+    fail = verify_candidate(snapshot, bad_c, check_flags=True)
+    assert fail.passed is False
+    assert [(d.name, d.expected, d.actual) for d in fail.reg_diffs] == [
+        ("s0", f32_bits(3.75), f32_bits(4.0))
+    ]
+    assert "s0" in fail.format_feedback()

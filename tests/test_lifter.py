@@ -253,3 +253,135 @@ def test_lifts_sign_zero_extensions_and_byte_reversals() -> None:
     )
     res = verify_candidate(snap, lifted.c_code, check_flags=True)
     assert res.passed is True, res.format_feedback()
+
+
+def _f32_bits(value: float) -> int:
+    return struct.unpack("<I", struct.pack("<f", value))[0]
+
+
+def test_lifts_vfp_memory_and_stack() -> None:
+    # 0x100000: vldr   s0, [pc, #0x1C]  -> carga literal 3.5f en 0x100024
+    # 0x100004: vstr   s0, [r0, #0]
+    # 0x100008: vpush  {s0, s1}
+    # 0x10000C: vpop   {s2, s3}
+    # 0x100010: vstmia r0!, {s2, s3}
+    # 0x100014: sub    r0, r0, #8
+    # 0x100018: vldmia r0!, {s4, s5}
+    # 0x10001C: vldr   d3, [r0, #-8]
+    # 0x100020: bx     lr
+    # 0x100024: literal 3.5f
+    code = (
+        bytes.fromhex(
+            "07 0A 9F ED  "  # vldr   s0, [pc, #0x1C]
+            "00 0A 80 ED  "  # vstr   s0, [r0]
+            "02 0A 2D ED  "  # vpush  {s0, s1}
+            "02 1A BD EC  "  # vpop   {s2, s3}
+            "02 1A A0 EC  "  # vstmia r0!, {s2, s3}
+            "08 00 40 E2  "  # sub    r0, r0, #8
+            "02 2A B0 EC  "  # vldmia r0!, {s4, s5}
+            "02 3B 10 ED  "  # vldr   d3, [r0, #-8]
+            "1E FF 2F E1"    # bx     lr
+        )
+        + struct.pack("<f", 3.5)
+    )
+    lifted = lift_function(code, 0x00100000, 0x00100000, len(code))
+    assert lifted.fully_lifted is True, lifted.unsupported
+
+    s_init = [0] * 32
+    s_init[1] = _f32_bits(-1.25)
+    regs = [0] * 16
+    regs[0] = 0x00100400
+    regs[13] = 0x00100800
+    snap = Snapshot(
+        mode="arm",
+        start_address=0x00100000,
+        initial_cpu=CpuState(regs=tuple(regs), s=tuple(s_init)),
+        mem_base=0x00100000,
+        initial_mem=code.ljust(0x1000, b"\x00"),
+    )
+    res = verify_candidate(snap, lifted.c_code, check_flags=True)
+    assert res.passed is True, res.format_feedback()
+
+
+def test_lifts_vfp_arithmetic_mov_and_conversions() -> None:
+    #   s0 = r0 (-7) -> vcvt.f32.s32 s0, s0 (-7.0)
+    #   s3 = vadd.f32 s1, s2 (2.5 + 4.0 = 6.5)
+    #   s4 = vsub.f32 s3, s1 (6.5 - 2.5 = 4.0)
+    #   s5 = vmul.f32 s4, s0 (4.0 * -7.0 = -28.0)
+    #   s6 = vdiv.f32 s5, s2 (-28.0 / 4.0 = -7.0)
+    #   s7 = vmla.f32 s7, s1, s2  (1.75 + 2.5 * 4.0 = 11.75)
+    #   s8 = vmov.f32 s7
+    #   s9 = vcvt.s32.f32 s8 (trunca hacia cero -> 11)
+    #   r1 = vmov s9
+    code = bytes.fromhex(
+        "10 0A 00 EE  "  # vmov         s0, r0
+        "C0 0A B8 EE  "  # vcvt.f32.s32 s0, s0
+        "81 1A 70 EE  "  # vadd.f32     s3, s1, s2
+        "C0 2A 31 EE  "  # vsub.f32     s4, s3, s1
+        "80 2A 62 EE  "  # vmul.f32     s5, s4, s0
+        "81 3A 82 EE  "  # vdiv.f32     s6, s5, s2
+        "01 3A 41 EE  "  # vmla.f32     s7, s1, s2
+        "63 4A B0 EE  "  # vmov.f32     s8, s7
+        "C4 4A FD EE  "  # vcvt.s32.f32 s9, s8
+        "90 1A 14 EE  "  # vmov         r1, s9
+        "1E FF 2F E1"    # bx           lr
+    )
+    lifted = lift_function(code, 0x00100000, 0x00100000, len(code))
+    assert lifted.fully_lifted is True, lifted.unsupported
+
+    s_init = [0] * 32
+    s_init[1] = _f32_bits(2.5)
+    s_init[2] = _f32_bits(4.0)
+    s_init[7] = _f32_bits(1.75)
+    regs = [0] * 16
+    regs[0] = 0xFFFFFFF9  # -7 en complemento a 2
+    snap = Snapshot(
+        mode="arm",
+        start_address=0x00100000,
+        initial_cpu=CpuState(regs=tuple(regs), s=tuple(s_init)),
+        mem_base=0x00100000,
+        initial_mem=code.ljust(0x1000, b"\x00"),
+    )
+    res = verify_candidate(snap, lifted.c_code, check_flags=True)
+    assert res.passed is True, res.format_feedback()
+
+
+def test_lifts_vfp_compare_and_vmrs_branch() -> None:
+    # 0x100000: vcmpe.f32 s0, s1
+    # 0x100004: vmrs      apsr_nzcv, fpscr
+    # 0x100008: bgt       #0x100018
+    # 0x10000C: blt       #0x100020
+    # 0x100010: mov       r0, #0   (igual)
+    # 0x100014: bx        lr
+    # 0x100018: mov       r0, #1   (mayor)
+    # 0x10001C: bx        lr
+    # 0x100020: mvn       r0, #0   (menor -> -1)
+    # 0x100024: bx        lr
+    code = bytes.fromhex(
+        "E0 0A B4 EE  "  # vcmpe.f32 s0, s1
+        "10 FA F1 EE  "  # vmrs      apsr_nzcv, fpscr
+        "02 00 00 CA  "  # bgt       +8 -> 0x100018
+        "03 00 00 BA  "  # blt       +12 -> 0x100020
+        "00 00 A0 E3  "  # mov       r0, #0
+        "1E FF 2F E1  "  # bx        lr
+        "01 00 A0 E3  "  # mov       r0, #1
+        "1E FF 2F E1  "  # bx        lr
+        "00 00 E0 E3  "  # mvn       r0, #0
+        "1E FF 2F E1"    # bx        lr
+    )
+    lifted = lift_function(code, 0x00100000, 0x00100000, len(code))
+    assert lifted.fully_lifted is True, lifted.unsupported
+
+    for left, right in ((1.0, 2.0), (2.0, 2.0), (3.0, 2.0)):
+        s_init = [0] * 32
+        s_init[0] = _f32_bits(left)
+        s_init[1] = _f32_bits(right)
+        snap = Snapshot(
+            mode="arm",
+            start_address=0x00100000,
+            initial_cpu=CpuState(regs=(0,) * 16, s=tuple(s_init)),
+            mem_base=0x00100000,
+            initial_mem=code.ljust(0x1000, b"\x00"),
+        )
+        res = verify_candidate(snap, lifted.c_code, check_flags=True)
+        assert res.passed is True, f"fallo para ({left}, {right}):\n{res.format_feedback()}"

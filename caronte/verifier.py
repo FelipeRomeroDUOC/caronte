@@ -24,7 +24,10 @@ import tempfile
 
 from unicorn import UC_ARCH_ARM, UC_MODE_ARM, UC_MODE_THUMB, Uc, UcError
 from unicorn.arm_const import (
+    UC_ARM_REG_C1_C0_2,
     UC_ARM_REG_CPSR,
+    UC_ARM_REG_FPEXC,
+    UC_ARM_REG_FPSCR,
     UC_ARM_REG_LR,
     UC_ARM_REG_PC,
     UC_ARM_REG_R0,
@@ -40,6 +43,7 @@ from unicorn.arm_const import (
     UC_ARM_REG_R10,
     UC_ARM_REG_R11,
     UC_ARM_REG_R12,
+    UC_ARM_REG_S0,
     UC_ARM_REG_SP,
 )
 
@@ -50,6 +54,11 @@ DEFAULT_SENTINEL_RETURN_ADDRESS = 0xE0000000
 DEFAULT_MAX_INSTRUCTIONS = 100_000
 MAX_REPORTED_MEM_DIFFS = 32
 CPSR_NZCV_MASK = 0xF0000000
+CPACR_VFP_ENABLE_MASK = 0x00F00000
+FPEXC_ENABLE_BIT = 0x40000000
+_ZERO_VFP_REGS = (0,) * 32
+
+_UC_VFP_REGISTERS = tuple(UC_ARM_REG_S0 + i for i in range(32))
 
 _UC_REGISTERS = (
     UC_ARM_REG_R0,
@@ -90,13 +99,16 @@ _REGISTER_NAMES = (
 )
 
 # Única fuente de verdad del contrato C que ven las funciones candidatas.
-# Se antepone automáticamente al compilar para evitar duplicarlo en cada bloque.
+# Decisión VFP: s[32] almacena los bits crudos IEEE-754 de s0..s31 (d0..d15 son
+# pares adyacentes) para comparar bit a bit sin confundir -0.0, +0.0 o NaN.
 CARONTE_C_PREAMBLE = """\
 #include <stdint.h>
 
 typedef struct {
     uint32_t r[16];
+    uint32_t s[32];
     uint32_t cpsr;
+    uint32_t fpscr;
 } CaronteCpu;
 
 void caronte_fn(CaronteCpu *cpu, uint8_t *mem, uint32_t mem_base, uint32_t mem_size);
@@ -110,7 +122,9 @@ class VerifierError(Exception):
 class _CtypesCpu(ctypes.Structure):
     _fields_ = [
         ("r", ctypes.c_uint32 * 16),
+        ("s", ctypes.c_uint32 * 32),
         ("cpsr", ctypes.c_uint32),
+        ("fpscr", ctypes.c_uint32),
     ]
 
 
@@ -118,10 +132,14 @@ class _CtypesCpu(ctypes.Structure):
 class CpuState:
     regs: tuple[int, ...]
     cpsr: int = 0
+    s: tuple[int, ...] = _ZERO_VFP_REGS
+    fpscr: int = 0
 
     def __post_init__(self) -> None:
         if len(self.regs) != 16:
             raise VerifierError(f"Se esperan exactamente 16 registros (se recibieron {len(self.regs)}).")
+        if len(self.s) != 32:
+            raise VerifierError(f"Se esperan exactamente 32 registros VFP s0..s31 (se recibieron {len(self.s)}).")
 
 
 @dataclass(frozen=True)
@@ -227,6 +245,12 @@ def run_unicorn_reference(snapshot: Snapshot) -> tuple[CpuState, bytes]:
     if not (map_start <= stop_page < map_end):
         emulator.mem_map(stop_page, PAGE_SIZE_BYTES)
 
+    # Habilita CP10/CP11 y FPEXC.EN porque ARMv6 arranca con la unidad VFP
+    # desactivada; sin esto cualquier instrucción vldr/vadd dispara excepción.
+    cpacr = emulator.reg_read(UC_ARM_REG_C1_C0_2)
+    emulator.reg_write(UC_ARM_REG_C1_C0_2, cpacr | CPACR_VFP_ENABLE_MASK)
+    emulator.reg_write(UC_ARM_REG_FPEXC, FPEXC_ENABLE_BIT)
+
     for index, uc_reg in enumerate(_UC_REGISTERS):
         if index == 14:
             # Fija lr en la dirección centinela para detener la ejecución al volver.
@@ -235,7 +259,10 @@ def run_unicorn_reference(snapshot: Snapshot) -> tuple[CpuState, bytes]:
             continue
         else:
             emulator.reg_write(uc_reg, snapshot.initial_cpu.regs[index])
+    for index, uc_vfp_reg in enumerate(_UC_VFP_REGISTERS):
+        emulator.reg_write(uc_vfp_reg, snapshot.initial_cpu.s[index])
     emulator.reg_write(UC_ARM_REG_CPSR, snapshot.initial_cpu.cpsr)
+    emulator.reg_write(UC_ARM_REG_FPSCR, snapshot.initial_cpu.fpscr)
 
     start_pc = snapshot.start_address | 1 if snapshot.mode == "thumb" else snapshot.start_address
     try:
@@ -252,9 +279,11 @@ def run_unicorn_reference(snapshot: Snapshot) -> tuple[CpuState, bytes]:
         )
 
     final_regs = tuple(emulator.reg_read(uc_reg) & 0xFFFFFFFF for uc_reg in _UC_REGISTERS)
+    final_s = tuple(emulator.reg_read(uc_vfp_reg) & 0xFFFFFFFF for uc_vfp_reg in _UC_VFP_REGISTERS)
     final_cpsr = emulator.reg_read(UC_ARM_REG_CPSR) & 0xFFFFFFFF
+    final_fpscr = emulator.reg_read(UC_ARM_REG_FPSCR) & 0xFFFFFFFF
     final_mem = bytes(emulator.mem_read(snapshot.mem_base, snapshot.mem_size))
-    return CpuState(regs=final_regs, cpsr=final_cpsr), final_mem
+    return CpuState(regs=final_regs, cpsr=final_cpsr, s=final_s, fpscr=final_fpscr), final_mem
 
 
 def _find_c_compiler() -> str:
@@ -270,8 +299,20 @@ def _compile_candidate(c_code: str, temp_dir: Path) -> tuple[Path | None, str | 
     lib_path = temp_dir / "candidate.so"
     source_path.write_text(CARONTE_C_PREAMBLE + "\n" + c_code, encoding="utf-8")
 
+    # -ffp-contract=off evita que clang/gcc fusionen multiplicación+suma en FMA,
+    # manteniendo el mismo redondeo en dos pasos que la unidad VFPv2 de la 3DS.
     proc = subprocess.run(
-        [compiler, "-shared", "-fPIC", "-O1", "-std=c11", "-o", str(lib_path), str(source_path)],
+        [
+            compiler,
+            "-shared",
+            "-fPIC",
+            "-O1",
+            "-std=c11",
+            "-ffp-contract=off",
+            "-o",
+            str(lib_path),
+            str(source_path),
+        ],
         capture_output=True,
         text=True,
     )
@@ -292,13 +333,25 @@ def _run_compiled_candidate(lib_path: Path, snapshot: Snapshot) -> tuple[CpuStat
     cpu = _CtypesCpu()
     for index in range(16):
         cpu.r[index] = snapshot.stop_address if index == 14 else snapshot.initial_cpu.regs[index]
+    for index in range(32):
+        cpu.s[index] = snapshot.initial_cpu.s[index]
     cpu.cpsr = snapshot.initial_cpu.cpsr
+    cpu.fpscr = snapshot.initial_cpu.fpscr
 
     mem_buffer = ctypes.create_string_buffer(snapshot.initial_mem, snapshot.mem_size)
     fn(ctypes.byref(cpu), mem_buffer, snapshot.mem_base, snapshot.mem_size)
 
     final_regs = tuple(int(cpu.r[index]) & 0xFFFFFFFF for index in range(16))
-    return CpuState(regs=final_regs, cpsr=int(cpu.cpsr) & 0xFFFFFFFF), bytes(mem_buffer.raw)
+    final_s = tuple(int(cpu.s[index]) & 0xFFFFFFFF for index in range(32))
+    return (
+        CpuState(
+            regs=final_regs,
+            cpsr=int(cpu.cpsr) & 0xFFFFFFFF,
+            s=final_s,
+            fpscr=int(cpu.fpscr) & 0xFFFFFFFF,
+        ),
+        bytes(mem_buffer.raw),
+    )
 
 
 def verify_candidate(
@@ -309,9 +362,9 @@ def verify_candidate(
 ) -> VerificationResult:
     """Compara una función candidata en C contra la ejecución real en Unicorn.
 
-    Decisión de comparación: siempre exige igualdad exacta en r0..r14 y en toda
-    la RAM del snapshot; las banderas NZCV de CPSR son opcionales porque muchas
-    funciones en C no necesitan emular banderas internas que nadie lee.
+    Decisión de comparación: siempre exige igualdad exacta en r0..r14, s0..s31 y
+    toda la RAM del snapshot; las banderas NZCV de CPSR/FPSCR son opcionales
+    porque muchas funciones en C no necesitan emular banderas internas sin uso.
     """
     try:
         expected_cpu, expected_mem = run_unicorn_reference(snapshot)
@@ -339,6 +392,15 @@ def verify_candidate(
                     actual=actual_cpu.regs[index],
                 )
             )
+    for index in range(32):
+        if actual_cpu.s[index] != expected_cpu.s[index]:
+            reg_diffs.append(
+                RegisterDiff(
+                    name=f"s{index}",
+                    expected=expected_cpu.s[index],
+                    actual=actual_cpu.s[index],
+                )
+            )
 
     if check_flags:
         expected_flags = expected_cpu.cpsr & CPSR_NZCV_MASK
@@ -346,6 +408,12 @@ def verify_candidate(
         if actual_flags != expected_flags:
             reg_diffs.append(
                 RegisterDiff(name="cpsr(NZCV)", expected=expected_flags, actual=actual_flags)
+            )
+        expected_fp_flags = expected_cpu.fpscr & CPSR_NZCV_MASK
+        actual_fp_flags = actual_cpu.fpscr & CPSR_NZCV_MASK
+        if actual_fp_flags != expected_fp_flags:
+            reg_diffs.append(
+                RegisterDiff(name="fpscr(NZCV)", expected=expected_fp_flags, actual=actual_fp_flags)
             )
 
     mem_diffs: list[MemoryDiff] = []
@@ -391,6 +459,8 @@ def save_snapshot(snapshot: Snapshot, base_path: str | Path) -> tuple[Path, Path
         "mem_file": bin_path.name,
         "regs": list(snapshot.initial_cpu.regs),
         "cpsr": snapshot.initial_cpu.cpsr,
+        "s": list(snapshot.initial_cpu.s),
+        "fpscr": snapshot.initial_cpu.fpscr,
     }
     json_path.write_text(json.dumps(metadata, indent=2), encoding="utf-8")
     return json_path, bin_path
@@ -408,5 +478,10 @@ def load_snapshot(json_path: str | Path) -> Snapshot:
         max_instructions=metadata["max_instructions"],
         mem_base=metadata["mem_base"],
         initial_mem=bin_path.read_bytes(),
-        initial_cpu=CpuState(regs=tuple(metadata["regs"]), cpsr=metadata["cpsr"]),
+        initial_cpu=CpuState(
+            regs=tuple(metadata["regs"]),
+            cpsr=metadata["cpsr"],
+            s=tuple(metadata.get("s", _ZERO_VFP_REGS)),
+            fpscr=metadata.get("fpscr", 0),
+        ),
     )
