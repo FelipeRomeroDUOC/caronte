@@ -152,3 +152,104 @@ def test_rejects_out_of_bounds_and_unsupported_thumb_mode() -> None:
 
     with pytest.raises(LifterError, match="excede"):
         lift_function(code, 0x00100000, 0x00100000, 16)
+
+
+def test_lifts_armv6_hint_nop_without_side_effects() -> None:
+    # 0xE320F000 es el nop real de ARMv6 (Capstone lo marca como ARM_INS_HINT).
+    code = bytes.fromhex(
+        "07 00 A0 E3  "  # mov r0, #7
+        "00 F0 20 E3  "  # nop (ARM_INS_HINT)
+        "1E FF 2F E1"    # bx  lr
+    )
+
+    lifted = lift_function(code, 0x00100000, 0x00100000, len(code))
+    assert lifted.fully_lifted is True
+    assert lifted.unsupported == []
+
+    res = verify_candidate(_make_snapshot(code, regs={0: 0, 1: 42}), lifted.c_code, check_flags=True)
+    assert res.passed is True, res.format_feedback()
+
+
+def test_lifts_stm_ldm_variants_and_ldrd_strd() -> None:
+    # Bloque 1: stm/ldm con y sin '!', más strd/ldrd de 64 bits.
+    code_mem = bytes.fromhex(
+        "0E 00 A4 E8  "  # stmia r4!, {r1, r2, r3}
+        "0E 00 24 E9  "  # stmdb r4!, {r1, r2, r3}
+        "F8 20 C4 E1  "  # strd  r2, r3, [r4, #8]
+        "D8 60 C4 E1  "  # ldrd  r6, r7, [r4, #8]
+        "0E 00 94 E8  "  # ldmia r4,  {r1, r2, r3}
+        "1E FF 2F E1"    # bx    lr
+    )
+    lifted_mem = lift_function(code_mem, 0x00100000, 0x00100000, len(code_mem))
+    assert lifted_mem.fully_lifted is True, lifted_mem.unsupported
+
+    snap_mem = _make_snapshot(
+        code_mem,
+        regs={1: 0x11111111, 2: 0x22222222, 3: 0x33333333, 4: 0x00100400},
+    )
+    res_mem = verify_candidate(snap_mem, lifted_mem.c_code, check_flags=True)
+    assert res_mem.passed is True, res_mem.format_feedback()
+
+    # Bloque 2: retorno usando ldmia sp!, {r4, pc} (con literal basura después).
+    code_ret = bytes.fromhex(
+        "10 40 2D E9  "  # push  {r4, lr}
+        "09 40 A0 E3  "  # mov   r4, #9
+        "10 80 BD E8  "  # ldmia sp!, {r4, pc}
+        "FF FF FF FF"    # relleno inalcanzable
+    )
+    lifted_ret = lift_function(code_ret, 0x00100000, 0x00100000, len(code_ret))
+    assert lifted_ret.fully_lifted is True, lifted_ret.unsupported
+
+    snap_ret = _make_snapshot(code_ret, regs={4: 0xABCD1234, 13: 0x00100800})
+    res_ret = verify_candidate(snap_ret, lifted_ret.c_code, check_flags=True)
+    assert res_ret.passed is True, res_ret.format_feedback()
+
+
+def test_lifts_integer_multiplies_and_flags() -> None:
+    code = bytes.fromhex(
+        "91 02 00 E0  "  # mul   r0, r1, r2
+        "91 32 24 E0  "  # mla   r4, r1, r2, r3
+        "91 56 80 E0  "  # umull r5, r6, r1, r0
+        "91 78 C2 E0  "  # smull r7, r8, r1, r2
+        "99 09 10 E0  "  # muls  r0, r9, r9  -> actualiza NZ
+        "1E FF 2F E1"    # bx    lr
+    )
+    lifted = lift_function(code, 0x00100000, 0x00100000, len(code))
+    assert lifted.fully_lifted is True, lifted.unsupported
+
+    snap = _make_snapshot(
+        code,
+        regs={
+            1: 0xFFFFFFFD,  # -3 en complemento a 2
+            2: 5,
+            3: 100,
+            9: 0x80000000,  # cuadrado da 0 en 32 bits -> activa Z
+        },
+    )
+    res = verify_candidate(snap, lifted.c_code, check_flags=True)
+    assert res.passed is True, res.format_feedback()
+
+
+def test_lifts_sign_zero_extensions_and_byte_reversals() -> None:
+    code = bytes.fromhex(
+        "71 00 AF E6  "  # sxtb  r0, r1
+        "72 30 BF E6  "  # sxth  r3, r2
+        "71 40 EF E6  "  # uxtb  r4, r1
+        "72 50 FF E6  "  # uxth  r5, r2
+        "36 7F BF E6  "  # rev   r7, r6
+        "B6 8F BF E6  "  # rev16 r8, r6
+        "1E FF 2F E1"    # bx    lr
+    )
+    lifted = lift_function(code, 0x00100000, 0x00100000, len(code))
+    assert lifted.fully_lifted is True, lifted.unsupported
+
+    snap = _make_snapshot(
+        code,
+        regs={
+            1: 0x000000FE,  # -2 como byte con signo
+            2: 0x00008001,  # -32767 como media palabra con signo
+            6: 0x11223344,
+        },
+    )
+    res = verify_candidate(snap, lifted.c_code, check_flags=True)
+    assert res.passed is True, res.format_feedback()

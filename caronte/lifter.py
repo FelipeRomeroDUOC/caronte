@@ -44,27 +44,48 @@ from capstone.arm import (
     ARM_INS_CMN,
     ARM_INS_CMP,
     ARM_INS_EOR,
+    ARM_INS_HINT,
+    ARM_INS_LDM,
+    ARM_INS_LDMDA,
+    ARM_INS_LDMDB,
+    ARM_INS_LDMIB,
     ARM_INS_LDR,
     ARM_INS_LDRB,
+    ARM_INS_LDRD,
     ARM_INS_LDRH,
     ARM_INS_LDRSB,
     ARM_INS_LDRSH,
     ARM_INS_LSL,
     ARM_INS_LSR,
+    ARM_INS_MLA,
     ARM_INS_MOV,
+    ARM_INS_MUL,
     ARM_INS_MVN,
     ARM_INS_NOP,
     ARM_INS_ORR,
     ARM_INS_POP,
     ARM_INS_PUSH,
+    ARM_INS_REV,
+    ARM_INS_REV16,
     ARM_INS_ROR,
     ARM_INS_RSB,
+    ARM_INS_SMULL,
+    ARM_INS_STM,
+    ARM_INS_STMDA,
+    ARM_INS_STMDB,
+    ARM_INS_STMIB,
     ARM_INS_STR,
     ARM_INS_STRB,
+    ARM_INS_STRD,
     ARM_INS_STRH,
     ARM_INS_SUB,
+    ARM_INS_SXTB,
+    ARM_INS_SXTH,
     ARM_INS_TEQ,
     ARM_INS_TST,
+    ARM_INS_UMULL,
+    ARM_INS_UXTB,
+    ARM_INS_UXTH,
     ARM_OP_IMM,
     ARM_OP_MEM,
     ARM_OP_REG,
@@ -360,8 +381,164 @@ def _translate_instruction(
     ops = insn.operands
     addr = insn.address
 
-    if insn.id == ARM_INS_NOP:
+    if insn.id == ARM_INS_NOP or (insn.id == ARM_INS_HINT and insn.mnemonic == "nop"):
+        # En ARMv6, 0xE320F000 se decodifica como ARM_INS_HINT con mnemonic 'nop'.
+        # Filtrar por mnemonic evita silenciar otros hints reales (como wfi/wfe).
         return ["/* nop */"], None
+
+    if insn.id in (ARM_INS_STM, ARM_INS_STMIB, ARM_INS_STMDA, ARM_INS_STMDB,
+                   ARM_INS_LDM, ARM_INS_LDMIB, ARM_INS_LDMDA, ARM_INS_LDMDB):
+        if insn.usermode:
+            return None, _unsupported(insn, "stm/ldm con modo sistema (^) no soportado")
+        if len(ops) < 2 or ops[0].type != ARM_OP_REG:
+            return None, _unsupported(insn, "forma de stm/ldm no soportada")
+        base_idx = _REG_TO_INDEX.get(ops[0].reg)
+        reg_indices = [_REG_TO_INDEX.get(op.reg) for op in ops[1:] if op.type == ARM_OP_REG]
+        if base_idx is None or base_idx == 15 or not reg_indices or any(idx is None for idx in reg_indices):
+            return None, _unsupported(insn, "lista de registros stm/ldm no soportada")
+
+        count = len(reg_indices)
+        is_store = insn.id in (ARM_INS_STM, ARM_INS_STMIB, ARM_INS_STMDA, ARM_INS_STMDB)
+        if insn.id in (ARM_INS_STM, ARM_INS_LDM):
+            start_expr = f"cpu->r[{base_idx}]"
+            next_base_expr = f"cpu->r[{base_idx}] + {4 * count}u"
+        elif insn.id in (ARM_INS_STMIB, ARM_INS_LDMIB):
+            start_expr = f"cpu->r[{base_idx}] + 4u"
+            next_base_expr = f"cpu->r[{base_idx}] + {4 * count}u"
+        elif insn.id in (ARM_INS_STMDA, ARM_INS_LDMDA):
+            start_expr = f"cpu->r[{base_idx}] - {4 * (count - 1)}u"
+            next_base_expr = f"cpu->r[{base_idx}] - {4 * count}u"
+        else:
+            start_expr = f"cpu->r[{base_idx}] - {4 * count}u"
+            next_base_expr = f"cpu->r[{base_idx}] - {4 * count}u"
+
+        lines = [
+            f"uint32_t _base = {start_expr};",
+            f"uint32_t _next_base = {next_base_expr};",
+        ]
+        returns = False
+        for slot, idx in enumerate(reg_indices):
+            if is_store:
+                val_expr = f"0x{(addr + 8) & 0xFFFFFFFF:08X}u" if idx == 15 else f"cpu->r[{idx}]"
+                lines.append(f"caronte_write_u32(mem, mem_base, _base + {slot * 4}u, {val_expr});")
+            elif idx == 15:
+                # En ARMv6, cargar PC desde ldm equivale a retornar de la función.
+                returns = True
+            else:
+                lines.append(f"cpu->r[{idx}] = caronte_read_u32(mem, mem_base, _base + {slot * 4}u);")
+        if insn.writeback and (is_store or base_idx not in reg_indices):
+            lines.append(f"cpu->r[{base_idx}] = _next_base;")
+        if returns:
+            lines.append("return;")
+        return lines, None
+
+    if insn.id in (ARM_INS_LDRD, ARM_INS_STRD):
+        if len(ops) < 3 or ops[0].type != ARM_OP_REG or ops[1].type != ARM_OP_REG or ops[2].type != ARM_OP_MEM:
+            return None, _unsupported(insn, "forma de ldrd/strd no soportada")
+        rt_idx = _REG_TO_INDEX.get(ops[0].reg)
+        rt2_idx = _REG_TO_INDEX.get(ops[1].reg)
+        mem_op = ops[2].mem
+        base_expr = _reg_expr(mem_op.base, addr)
+        base_idx = _REG_TO_INDEX.get(mem_op.base)
+        if rt_idx is None or rt2_idx is None or rt_idx == 15 or rt2_idx == 15 or base_expr is None or base_idx is None:
+            return None, _unsupported(insn, "registros de ldrd/strd no soportados")
+
+        if mem_op.index:
+            idx_expr = _reg_expr(mem_op.index, addr)
+            if idx_expr is None:
+                return None, _unsupported(insn, "índice de ldrd/strd no soportado")
+            op_sign = "-" if ops[2].subtracted else "+"
+            addr_expr = f"({base_expr} {op_sign} {idx_expr})"
+        else:
+            addr_expr = f"({base_expr} + ({mem_op.disp}u))"
+
+        lines = [f"uint32_t _addr = {addr_expr};"]
+        post_indexed = len(ops) == 4
+        if insn.id == ARM_INS_LDRD:
+            lines.append("uint32_t _v0 = caronte_read_u32(mem, mem_base, _addr);")
+            lines.append("uint32_t _v1 = caronte_read_u32(mem, mem_base, _addr + 4u);")
+        else:
+            lines.append(f"caronte_write_u32(mem, mem_base, _addr, cpu->r[{rt_idx}]);")
+            lines.append(f"caronte_write_u32(mem, mem_base, _addr + 4u, cpu->r[{rt2_idx}]);")
+
+        if post_indexed:
+            post_op = _operand_expr(ops[3], addr)
+            if post_op is None:
+                return None, _unsupported(insn, "offset post-indexado en ldrd/strd no soportado")
+            post_sign = "-" if ops[3].subtracted else "+"
+            lines.append(f"cpu->r[{base_idx}] = {base_expr} {post_sign} {post_op[0]};")
+        elif insn.writeback:
+            lines.append(f"cpu->r[{base_idx}] = _addr;")
+
+        if insn.id == ARM_INS_LDRD:
+            lines.append(f"cpu->r[{rt_idx}] = _v0;")
+            lines.append(f"cpu->r[{rt2_idx}] = _v1;")
+        return lines, None
+
+    if insn.id in (ARM_INS_MUL, ARM_INS_MLA):
+        expected_ops = 3 if insn.id == ARM_INS_MUL else 4
+        if len(ops) != expected_ops or any(op.type != ARM_OP_REG for op in ops):
+            return None, _unsupported(insn, "forma de mul/mla no soportada")
+        indices = [_REG_TO_INDEX.get(op.reg) for op in ops]
+        if any(idx is None or idx == 15 for idx in indices):
+            return None, _unsupported(insn, "registros de mul/mla no soportados")
+        rd, rn, rm = indices[0], indices[1], indices[2]
+        expr = f"(cpu->r[{rn}] * cpu->r[{rm}])"
+        if insn.id == ARM_INS_MLA:
+            ra = indices[3]
+            expr = f"({expr} + cpu->r[{ra}])"
+        lines = [f"uint32_t _res = {expr};", f"cpu->r[{rd}] = _res;"]
+        if insn.update_flags:
+            lines.append("caronte_set_nz(cpu, _res);")
+        return lines, None
+
+    if insn.id in (ARM_INS_UMULL, ARM_INS_SMULL):
+        if len(ops) != 4 or any(op.type != ARM_OP_REG for op in ops):
+            return None, _unsupported(insn, "forma de umull/smull no soportada")
+        indices = [_REG_TO_INDEX.get(op.reg) for op in ops]
+        if any(idx is None or idx == 15 for idx in indices):
+            return None, _unsupported(insn, "registros de umull/smull no soportados")
+        rdlo, rdhi, rn, rm = indices
+        if insn.id == ARM_INS_UMULL:
+            mul_expr = f"((uint64_t)cpu->r[{rn}] * (uint64_t)cpu->r[{rm}])"
+        else:
+            mul_expr = f"((uint64_t)((int64_t)(int32_t)cpu->r[{rn}] * (int64_t)(int32_t)cpu->r[{rm}]))"
+        lines = [
+            f"uint64_t _full = {mul_expr};",
+            f"cpu->r[{rdlo}] = (uint32_t)(_full & 0xFFFFFFFFull);",
+            f"cpu->r[{rdhi}] = (uint32_t)(_full >> 32);",
+        ]
+        if insn.update_flags:
+            # En ARMv6, NZ de umull/smull provienen del resultado completo de 64 bits.
+            lines.extend([
+                "uint32_t _cpsr = cpu->cpsr & ~0xC0000000u;",
+                "if (_full & 0x8000000000000000ull) _cpsr |= 0x80000000u;",
+                "if (_full == 0ull) _cpsr |= 0x40000000u;",
+                "cpu->cpsr = _cpsr;",
+            ])
+        return lines, None
+
+    if insn.id in (ARM_INS_SXTB, ARM_INS_SXTH, ARM_INS_UXTB, ARM_INS_UXTH, ARM_INS_REV, ARM_INS_REV16):
+        if len(ops) != 2 or ops[0].type != ARM_OP_REG:
+            return None, _unsupported(insn, "forma de extensión/rev no soportada")
+        rd_idx = _REG_TO_INDEX.get(ops[0].reg)
+        src = _operand_expr(ops[1], addr)
+        if rd_idx is None or rd_idx == 15 or src is None:
+            return None, _unsupported(insn, "operandos de extensión/rev no soportados")
+        val_expr = src[0]
+        expr_map = {
+            ARM_INS_SXTB: "(uint32_t)(int32_t)(int8_t)(_v & 0xFFu)",
+            ARM_INS_SXTH: "(uint32_t)(int32_t)(int16_t)(_v & 0xFFFFu)",
+            ARM_INS_UXTB: "(_v & 0xFFu)",
+            ARM_INS_UXTH: "(_v & 0xFFFFu)",
+            ARM_INS_REV: "((_v >> 24) | ((_v >> 8) & 0xFF00u) | ((_v << 8) & 0xFF0000u) | (_v << 24))",
+            ARM_INS_REV16: "(((_v >> 8) & 0x00FF00FFu) | ((_v << 8) & 0xFF00FF00u))",
+        }
+        return [
+            "uint32_t _c = (cpu->cpsr >> 29) & 1u; (void)_c;",
+            f"uint32_t _v = {val_expr};",
+            f"cpu->r[{rd_idx}] = {expr_map[insn.id]};",
+        ], None
 
     if insn.id == ARM_INS_BX:
         if len(ops) == 1 and ops[0].type == ARM_OP_REG and ops[0].reg == ARM_REG_LR:
@@ -570,7 +747,7 @@ def _collect_reachable_function_instructions(
                     stop = True
             elif insn.id == ARM_INS_BX and unconditional:
                 stop = True
-            elif insn.id == ARM_INS_POP and unconditional:
+            elif insn.id in (ARM_INS_POP, ARM_INS_LDM, ARM_INS_LDMIB, ARM_INS_LDMDA, ARM_INS_LDMDB) and unconditional:
                 if any(op.type == ARM_OP_REG and op.reg == ARM_REG_PC for op in insn.operands):
                     stop = True
 
