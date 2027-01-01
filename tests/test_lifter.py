@@ -453,3 +453,111 @@ def test_lifts_mrc_tls_register_read() -> None:
     )
     res = verify_candidate(snap, lifted.c_code, check_flags=True)
     assert res.passed is True, res.format_feedback()
+
+
+def test_lifts_arm_switch_jump_table_ldrlo_pc() -> None:
+    import struct
+
+    code = bytearray(0x40)
+    struct.pack_into("<I", code, 0x00, 0xE3500003)  # cmp r0, #3
+    struct.pack_into("<I", code, 0x04, 0x379FF100)  # ldrlo pc, [pc, r0, lsl #2]
+    struct.pack_into("<I", code, 0x08, 0xEA00000A)  # b 0x00100038 (default)
+    struct.pack_into("<III", code, 0x0C, 0x00100018, 0x00100020, 0x0010002C)
+    struct.pack_into("<II", code, 0x18, 0xE3A0100B, 0xE12FFF1E)  # case 0: r1=11; bx lr
+    struct.pack_into("<II", code, 0x20, 0xE3A01016, 0xE12FFF1E)  # case 1: r1=22; bx lr
+    struct.pack_into("<I", code, 0x28, 0xE320F000)               # nop
+    struct.pack_into("<II", code, 0x2C, 0xE3A01021, 0xE12FFF1E)  # case 2: r1=33; bx lr
+    struct.pack_into("<II", code, 0x38, 0xE3A01063, 0xE12FFF1E)  # default: r1=99; bx lr
+
+    lifted = lift_function(bytes(code), 0x00100000, 0x00100000, len(code))
+    assert lifted.fully_lifted is True, lifted.unsupported
+    assert "switch (cpu->r[0])" in lifted.c_code
+
+    for selector in (0, 1, 2, 3, 99):
+        snap = _make_snapshot(bytes(code), regs={0: selector})
+        res = verify_candidate(snap, lifted.c_code, check_flags=True)
+        assert res.passed is True, f"fallo en case r0={selector}:\n{res.format_feedback()}"
+
+
+def test_lifts_sbc_sbcs_without_clobbering_flags() -> None:
+    import struct
+
+    code = struct.pack(
+        "<III",
+        0xE0C10002,  # sbc  r0, r1, r2  (NO debe cambiar flags)
+        0xE0D13002,  # sbcs r3, r1, r2  (SÍ actualiza NZCV)
+        0xE12FFF1E,  # bx   lr
+    )
+    lifted = lift_function(code, 0x00100000, 0x00100000, len(code))
+    assert lifted.fully_lifted is True, lifted.unsupported
+
+    for cpsr in (0x00000000, 0x20000000):  # C=0 (préstamo) y C=1 (sin préstamo)
+        for r1, r2 in ((10, 3), (3, 10), (0, 0)):
+            snap = _make_snapshot(code, regs={1: r1, 2: r2}, cpsr=cpsr)
+            res = verify_candidate(snap, lifted.c_code, check_flags=True)
+            assert res.passed is True, f"fallo r1={r1}, r2={r2}, cpsr=0x{cpsr:08X}:\n{res.format_feedback()}"
+
+
+def test_lifts_smulbb_smlal_and_uqsub8() -> None:
+    import struct
+
+    code = struct.pack(
+        "<IIII",
+        0xE1600281,  # smulbb r0, r1, r2
+        0xE0F34291,  # smlals r4, r3, r1, r2
+        0xE6665FF7,  # uqsub8 r5, r6, r7
+        0xE12FFF1E,  # bx     lr
+    )
+    lifted = lift_function(code, 0x00100000, 0x00100000, len(code))
+    assert lifted.fully_lifted is True, lifted.unsupported
+
+    snap = _make_snapshot(
+        code,
+        regs={
+            1: 0x0001FFF6,  # low16 = -10
+            2: 0x00020007,  # low16 = 7
+            3: 0xFFFFFFFF,  # acc hi
+            4: 0xFFFFFF00,  # acc lo
+            6: 0x0A05FF00,  # bytes para uqsub8
+            7: 0x03080102,  # espera 0x0700FE00 (saturación en 0)
+        },
+    )
+    res = verify_candidate(snap, lifted.c_code, check_flags=True)
+    assert res.passed is True, res.format_feedback()
+
+
+def test_lifts_vnmls_and_vabs_f32() -> None:
+    import struct
+
+    code = struct.pack(
+        "<III",
+        0xEE100A81,  # vnmls.f32 s0, s1, s2
+        0xEEB01AC2,  # vabs.f32  s3, s4
+        0xE12FFF1E,  # bx        lr
+    )
+    lifted = lift_function(code, 0x00100000, 0x00100000, len(code))
+    assert lifted.fully_lifted is True, lifted.unsupported
+
+    def _f32_bits(val: float) -> int:
+        return struct.unpack("<I", struct.pack("<f", val))[0]
+
+    snap = Snapshot(
+        mode="arm",
+        start_address=0x00100000,
+        initial_cpu=CpuState(
+            regs=(0,) * 16,
+            s=(
+                _f32_bits(1.5),   # s0 (acc)
+                _f32_bits(3.0),   # s1
+                _f32_bits(2.0),   # s2 -> vnmls: (3*2) - 1.5 = 4.5
+                0,                # s3
+                0x80000000,       # s4 = -0.0 -> vabs: +0.0 exacto
+                *([0] * 27),
+            ),
+        ),
+        mem_base=0x00100000,
+        initial_mem=code.ljust(0x1000, b"\x00"),
+    )
+    res = verify_candidate(snap, lifted.c_code, check_flags=True)
+    assert res.passed is True, res.format_feedback()
+

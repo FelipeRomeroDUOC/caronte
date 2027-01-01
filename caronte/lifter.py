@@ -75,6 +75,9 @@ from capstone.arm import (
     ARM_INS_REV16,
     ARM_INS_ROR,
     ARM_INS_RSB,
+    ARM_INS_SBC,
+    ARM_INS_SMLAL,
+    ARM_INS_SMULBB,
     ARM_INS_SMULL,
     ARM_INS_STM,
     ARM_INS_STMDA,
@@ -90,8 +93,10 @@ from capstone.arm import (
     ARM_INS_TEQ,
     ARM_INS_TST,
     ARM_INS_UMULL,
+    ARM_INS_UQSUB8,
     ARM_INS_UXTB,
     ARM_INS_UXTH,
+    ARM_INS_VABS,
     ARM_INS_VADD,
     ARM_INS_VCMP,
     ARM_INS_VCMPE,
@@ -105,6 +110,7 @@ from capstone.arm import (
     ARM_INS_VMRS,
     ARM_INS_VMUL,
     ARM_INS_VNEG,
+    ARM_INS_VNMLS,
     ARM_INS_VPOP,
     ARM_INS_VPUSH,
     ARM_INS_VSQRT,
@@ -358,6 +364,27 @@ static inline uint32_t caronte_adc_flags(CaronteCpu *cpu, uint32_t a, uint32_t b
     cpu->cpsr = cpsr;
     return res;
 }
+static inline uint32_t caronte_sbc_flags(CaronteCpu *cpu, uint32_t a, uint32_t b, uint32_t carry_in) {
+    // En ARMv6, SBC equivale a a + ~b + C (C=1 significa "sin préstamo").
+    uint32_t nb = ~b;
+    uint64_t full = (uint64_t)a + (uint64_t)nb + (uint64_t)(carry_in & 1u);
+    uint32_t res = (uint32_t)full;
+    uint32_t cpsr = cpu->cpsr & ~0xF0000000u;
+    if (res & 0x80000000u) cpsr |= 0x80000000u;
+    if (res == 0u) cpsr |= 0x40000000u;
+    if (full > 0xFFFFFFFFull) cpsr |= 0x20000000u;
+    if ((~(a ^ nb) & (a ^ res)) & 0x80000000u) cpsr |= 0x10000000u;
+    cpu->cpsr = cpsr;
+    return res;
+}
+static inline uint32_t caronte_uqsub8(uint32_t a, uint32_t b) {
+    uint32_t out = 0u;
+    for (int i = 0; i < 4; ++i) {
+        int32_t diff = (int32_t)((a >> (i * 8)) & 0xFFu) - (int32_t)((b >> (i * 8)) & 0xFFu);
+        if (diff > 0) out |= ((uint32_t)diff << (i * 8));
+    }
+    return out;
+}
 static inline void caronte_fcmp_flags(CaronteCpu *cpu, float a, float b) {
     uint32_t fpscr = cpu->fpscr & ~0xF0000000u;
     if (a != a || b != b) {
@@ -470,6 +497,8 @@ _VFP_INSN_IDS = frozenset(
         ARM_INS_VDIV,
         ARM_INS_VMLA,
         ARM_INS_VMLS,
+        ARM_INS_VNMLS,
+        ARM_INS_VABS,
         ARM_INS_VNEG,
         ARM_INS_VSQRT,
         ARM_INS_VCMP,
@@ -635,17 +664,21 @@ def _translate_vfp_instruction(insn) -> tuple[list[str] | None, UnsupportedInstr
                     ], None
         return None, _unsupported(insn, f"conversión '{insn.mnemonic}' aún no soportada")
 
-    if insn.id in (ARM_INS_VADD, ARM_INS_VSUB, ARM_INS_VMUL, ARM_INS_VDIV, ARM_INS_VMLA, ARM_INS_VMLS):
+    if insn.id in (ARM_INS_VADD, ARM_INS_VSUB, ARM_INS_VMUL, ARM_INS_VDIV, ARM_INS_VMLA, ARM_INS_VMLS, ARM_INS_VNMLS):
         if ".f32" in insn.mnemonic and len(ops) == 3 and all(op.type == ARM_OP_REG for op in ops):
             sd, sn, sm = _s_reg_index(ops[0].reg), _s_reg_index(ops[1].reg), _s_reg_index(ops[2].reg)
             if sd is not None and sn is not None and sm is not None:
                 a = f"caronte_bits_to_f32(cpu->s[{sn}])"
                 b = f"caronte_bits_to_f32(cpu->s[{sm}])"
-                if insn.id in (ARM_INS_VMLA, ARM_INS_VMLS):
+                if insn.id in (ARM_INS_VMLA, ARM_INS_VMLS, ARM_INS_VNMLS):
                     acc = f"caronte_bits_to_f32(cpu->s[{sd}])"
-                    op_sign = "+" if insn.id == ARM_INS_VMLA else "-"
-                    # En ARMv6 VFPv2, vmla/vmls.f32 acumulan el producto sin fusión FMA.
-                    expr = f"({acc} {op_sign} ({a} * {b}))"
+                    if insn.id == ARM_INS_VNMLS:
+                        # En ARMv6 VFPv2, vnmls.f32 calcula (sn * sm) - sd sin fusión FMA.
+                        expr = f"(({a} * {b}) - {acc})"
+                    else:
+                        op_sign = "+" if insn.id == ARM_INS_VMLA else "-"
+                        # En ARMv6 VFPv2, vmla/vmls.f32 acumulan el producto sin fusión FMA.
+                        expr = f"({acc} {op_sign} ({a} * {b}))"
                 else:
                     op_char = {
                         ARM_INS_VADD: "+",
@@ -666,12 +699,14 @@ def _translate_vfp_instruction(insn) -> tuple[list[str] | None, UnsupportedInstr
                 ], None
         return None, _unsupported(insn, f"operación '{insn.mnemonic}' aún no soportada")
 
-    if insn.id == ARM_INS_VNEG:
+    if insn.id in (ARM_INS_VNEG, ARM_INS_VABS):
         if ".f32" in insn.mnemonic and len(ops) == 2 and all(op.type == ARM_OP_REG for op in ops):
             sd, sm = _s_reg_index(ops[0].reg), _s_reg_index(ops[1].reg)
             if sd is not None and sm is not None:
-                # Invertir solo el bit de signo conserva exactamente el comportamiento IEEE-754 (incluido -0.0 y NaN).
-                return [f"cpu->s[{sd}] = cpu->s[{sm}] ^ 0x80000000u;"], None
+                # Operar solo sobre el bit de signo conserva exactamente -0.0 y NaN según IEEE-754.
+                if insn.id == ARM_INS_VNEG:
+                    return [f"cpu->s[{sd}] = cpu->s[{sm}] ^ 0x80000000u;"], None
+                return [f"cpu->s[{sd}] = cpu->s[{sm}] & 0x7FFFFFFFu;"], None
         return None, _unsupported(insn, f"operación '{insn.mnemonic}' aún no soportada")
 
     if insn.id in (ARM_INS_VCMP, ARM_INS_VCMPE):
@@ -869,6 +904,51 @@ def _translate_instruction(
                 "cpu->cpsr = _cpsr;",
             ])
         return lines, None
+
+    if insn.id == ARM_INS_SMLAL:
+        if len(ops) != 4 or any(op.type != ARM_OP_REG for op in ops):
+            return None, _unsupported(insn, "forma de smlal no soportada")
+        indices = [_REG_TO_INDEX.get(op.reg) for op in ops]
+        if any(idx is None or idx == 15 for idx in indices):
+            return None, _unsupported(insn, "registros de smlal no soportados")
+        rdlo, rdhi, rn, rm = indices
+        lines = [
+            f"uint64_t _acc = ((uint64_t)cpu->r[{rdhi}] << 32) | (uint64_t)cpu->r[{rdlo}];",
+            f"uint64_t _prod = (uint64_t)((int64_t)(int32_t)cpu->r[{rn}] * (int64_t)(int32_t)cpu->r[{rm}]);",
+            "uint64_t _full = _acc + _prod;",
+            f"cpu->r[{rdlo}] = (uint32_t)(_full & 0xFFFFFFFFull);",
+            f"cpu->r[{rdhi}] = (uint32_t)(_full >> 32);",
+        ]
+        if insn.update_flags:
+            lines.extend([
+                "uint32_t _cpsr = cpu->cpsr & ~0xC0000000u;",
+                "if (_full & 0x8000000000000000ull) _cpsr |= 0x80000000u;",
+                "if (_full == 0ull) _cpsr |= 0x40000000u;",
+                "cpu->cpsr = _cpsr;",
+            ])
+        return lines, None
+
+    if insn.id == ARM_INS_SMULBB:
+        if len(ops) != 3 or any(op.type != ARM_OP_REG for op in ops):
+            return None, _unsupported(insn, "forma de smulbb no soportada")
+        indices = [_REG_TO_INDEX.get(op.reg) for op in ops]
+        if any(idx is None or idx == 15 for idx in indices):
+            return None, _unsupported(insn, "registros de smulbb no soportados")
+        rd, rn, rm = indices
+        return [
+            f"int32_t _a = (int32_t)(int16_t)(cpu->r[{rn}] & 0xFFFFu);",
+            f"int32_t _b = (int32_t)(int16_t)(cpu->r[{rm}] & 0xFFFFu);",
+            f"cpu->r[{rd}] = (uint32_t)(_a * _b);",
+        ], None
+
+    if insn.id == ARM_INS_UQSUB8:
+        if len(ops) != 3 or any(op.type != ARM_OP_REG for op in ops):
+            return None, _unsupported(insn, "forma de uqsub8 no soportada")
+        indices = [_REG_TO_INDEX.get(op.reg) for op in ops]
+        if any(idx is None or idx == 15 for idx in indices):
+            return None, _unsupported(insn, "registros de uqsub8 no soportados")
+        rd, rn, rm = indices
+        return [f"cpu->r[{rd}] = caronte_uqsub8(cpu->r[{rn}], cpu->r[{rm}]);"], None
 
     if insn.id in (ARM_INS_SXTB, ARM_INS_SXTH, ARM_INS_UXTB, ARM_INS_UXTH, ARM_INS_REV, ARM_INS_REV16):
         if len(ops) != 2 or ops[0].type != ARM_OP_REG:
@@ -1072,6 +1152,7 @@ def _translate_instruction(
         ARM_INS_ADD,
         ARM_INS_ADC,
         ARM_INS_SUB,
+        ARM_INS_SBC,
         ARM_INS_RSB,
         ARM_INS_AND,
         ARM_INS_ORR,
@@ -1101,6 +1182,14 @@ def _translate_instruction(
                 if sets_flags
                 else f"({lhs} + {rhs_val} + _carry_in)"
             )
+        elif insn.id == ARM_INS_SBC:
+            # Mismo fallo de Capstone 5.0.7: 'sbc' sin 's' también reporta update_flags=True.
+            sets_flags = insn.mnemonic.startswith("sbcs")
+            expr = (
+                f"caronte_sbc_flags(cpu, {lhs}, {rhs_val}, _carry_in)"
+                if sets_flags
+                else f"({lhs} + ~({rhs_val}) + _carry_in)"
+            )
         elif insn.id == ARM_INS_SUB:
             expr = f"caronte_sub_flags(cpu, {lhs}, {rhs_val})" if insn.update_flags else f"({lhs} - {rhs_val})"
         elif insn.id == ARM_INS_RSB:
@@ -1122,12 +1211,77 @@ def _translate_instruction(
     return None, _unsupported(insn, f"instrucción '{insn.mnemonic}' aún no soportada en lifter v1")
 
 
+def _detect_switch_table(
+    prev_insn,
+    insn,
+    code: bytes,
+    base_address: int,
+    start_address: int,
+    end_address: int,
+) -> tuple[int, list[int]] | None:
+    """Reconoce tablas switch ARMv6: cmp rX, #N ; ldrlo pc, [pc, rX, lsl #2].
+
+    Decisión de diseño: validar que el límite superior N sea razonable y que cada
+    puntero apunte dentro del rango de la función (fuera de la propia tabla)
+    evita confundir cargas indirectas arbitrarias con tablas switch.
+    """
+    if prev_insn is None or prev_insn.address + 4 != insn.address:
+        return None
+    if prev_insn.id != ARM_INS_CMP or prev_insn.cc not in (ARM_CC_AL, ARM_CC_INVALID):
+        return None
+    if len(prev_insn.operands) != 2:
+        return None
+    cmp_reg_op, cmp_imm_op = prev_insn.operands
+    if cmp_reg_op.type != ARM_OP_REG or cmp_imm_op.type != ARM_OP_IMM:
+        return None
+    case_count = cmp_imm_op.imm
+    if not (1 <= case_count <= 256):
+        return None
+
+    if insn.id != ARM_INS_LDR or insn.cc != ARM_CC_LO or len(insn.operands) != 2:
+        return None
+    dst_op, mem_op = insn.operands
+    if dst_op.type != ARM_OP_REG or dst_op.reg != ARM_REG_PC or mem_op.type != ARM_OP_MEM:
+        return None
+    mem = mem_op.mem
+    if (
+        mem.base != ARM_REG_PC
+        or mem.index != cmp_reg_op.reg
+        or mem_op.subtracted
+        or mem.disp != 0
+        or mem_op.shift.type != ARM_SFT_LSL
+        or mem_op.shift.value != 2
+    ):
+        return None
+
+    reg_idx = _REG_TO_INDEX.get(cmp_reg_op.reg)
+    if reg_idx is None or reg_idx == 15:
+        return None
+
+    table_addr = insn.address + 8
+    table_off = table_addr - base_address
+    table_end = table_addr + case_count * 4
+    if table_off < 0 or table_off + case_count * 4 > len(code):
+        return None
+
+    targets: list[int] = []
+    for i in range(case_count):
+        target = int.from_bytes(code[table_off + i * 4 : table_off + (i + 1) * 4], "little")
+        if (target & 3) != 0 or not (start_address <= target < end_address):
+            return None
+        if table_addr <= target < table_end:
+            return None
+        targets.append(target)
+    return reg_idx, targets
+
+
 def _collect_reachable_function_instructions(
     code: bytes,
     base_address: int,
     start_address: int,
     end_address: int,
     known_functions: set[int] | None = None,
+    switch_tables: dict[int, tuple[int, list[int]]] | None = None,
 ) -> list:
     """Recorre solo las instrucciones alcanzables dentro del rango de la función.
 
@@ -1142,6 +1296,7 @@ def _collect_reachable_function_instructions(
 
     while queue:
         block_start = queue.popleft()
+        prev_insn = None
         for insn in iter_instructions_from(disassembler, code, base_address, block_start, end_address):
             if insn.address in visited:
                 break
@@ -1149,7 +1304,15 @@ def _collect_reachable_function_instructions(
 
             unconditional = insn.cc in (ARM_CC_AL, ARM_CC_INVALID)
             stop = False
-            if insn.id == ARM_INS_B and insn.operands and insn.operands[0].type == ARM_OP_IMM:
+            sw = _detect_switch_table(prev_insn, insn, code, base_address, start_address, end_address)
+            if sw is not None:
+                if switch_tables is not None:
+                    switch_tables[insn.address] = sw
+                for target in sw[1]:
+                    if target not in queued:
+                        queued.add(target)
+                        queue.append(target)
+            elif insn.id == ARM_INS_B and insn.operands and insn.operands[0].type == ARM_OP_IMM:
                 target = insn.operands[0].imm & 0xFFFFFFFF
                 is_tail_call = (
                     known_functions is not None
@@ -1167,6 +1330,7 @@ def _collect_reachable_function_instructions(
                 if any(op.type == ARM_OP_REG and op.reg == ARM_REG_PC for op in insn.operands):
                     stop = True
 
+            prev_insn = insn
             if stop:
                 break
 
@@ -1212,9 +1376,15 @@ def lift_function(
         raise LifterError("El rango de la función excede los bytes disponibles de '.code'.")
 
     end_address = start_address + effective_size
+    switch_tables: dict[int, tuple[int, list[int]]] = {}
     try:
         insns = _collect_reachable_function_instructions(
-            code, base_address, start_address, end_address, known_functions=known_functions
+            code,
+            base_address,
+            start_address,
+            end_address,
+            known_functions=known_functions,
+            switch_tables=switch_tables,
         )
     except DisasmError as exc:
         raise LifterError(str(exc)) from exc
@@ -1225,14 +1395,28 @@ def lift_function(
     emitted: list[tuple[int, str, list[str]]] = []
 
     for insn in insns:
-        body_lines, error = _translate_instruction(
-            insn,
-            start_address,
-            end_address,
-            labels_needed,
-            known_functions=known_functions,
-            visited_addresses=visited_addresses,
-        )
+        if insn.address in switch_tables:
+            reg_idx, targets = switch_tables[insn.address]
+            if all(t in visited_addresses for t in targets):
+                body_lines = [f"switch (cpu->r[{reg_idx}]) {{"]
+                for case_idx, target in enumerate(targets):
+                    labels_needed.add(target)
+                    body_lines.append(f"    case {case_idx}u: goto L_{target:08X};")
+                body_lines.append("    default: break;")
+                body_lines.append("}")
+                error = None
+            else:
+                body_lines = None
+                error = _unsupported(insn, "tabla switch con destino no alcanzado")
+        else:
+            body_lines, error = _translate_instruction(
+                insn,
+                start_address,
+                end_address,
+                labels_needed,
+                known_functions=known_functions,
+                visited_addresses=visited_addresses,
+            )
         if error is not None:
             unsupported.append(error)
             emitted.append((insn.address, f"{insn.mnemonic} {insn.op_str}", [f"/* UNSUPPORTED: {error.reason} */"]))
