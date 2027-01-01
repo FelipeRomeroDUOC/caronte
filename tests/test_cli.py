@@ -99,13 +99,14 @@ def test_cli_kit_build_validate_and_apply_roundtrip(tmp_path, capsys) -> None:
     assert kit_file.exists()
 
     assert main(["kit-validate", str(kit_file), "--rom", str(rom)]) == 0
-    assert main(["apply", str(rom), str(kit_file), "-o", str(out_dir)]) == 0
+    assert main(["apply", str(rom), str(kit_file), "-o", str(out_dir), "--chunk-size", "0"]) == 0
 
     assert (out_dir / "functions.c").is_file()
     assert (out_dir / "shaders" / "shader_00.vert").is_file()
     report = json.loads((out_dir / "report.json").read_text(encoding="utf-8"))
     # La pista en hints.json debe desbloquear fn_00100020 además de 0x00100000.
     assert report["arm_functions"] == 2
+    assert report["c_files"] == 1
     assert report["shaders_translated"] == 1
     assert report["shaders_skipped"] == []
 
@@ -115,6 +116,31 @@ def test_cli_kit_build_validate_and_apply_roundtrip(tmp_path, capsys) -> None:
     err_out = capsys.readouterr().err
     assert rc_bad == 1
     assert "no coincide" in err_out
+
+
+def test_cli_apply_emits_split_c_units(tmp_path) -> None:
+    rom = tmp_path / "base.3ds"
+    _write_synthetic_rom(rom)
+    hints_file = save_hints(
+        [IndirectTargetHint(0x00100000, 0x00100020, "arm", "r3")],
+        tmp_path / "hints.json",
+    )
+    kit_file = tmp_path / "split.crtkit"
+    out_dir = tmp_path / "split_applied"
+
+    assert main(["kit-build", str(rom), "-o", str(kit_file), "--hints", str(hints_file)]) == 0
+    assert main(["apply", str(rom), str(kit_file), "-o", str(out_dir), "--chunk-size", "1"]) == 0
+
+    src_dir = out_dir / "src"
+    assert not (out_dir / "functions.c").exists()
+    assert (src_dir / "caronte_gen.h").is_file()
+    assert (src_dir / "functions_000.c").is_file()
+    assert (src_dir / "functions_001.c").is_file()
+    assert (src_dir / "entry.c").is_file()
+
+    report = json.loads((out_dir / "report.json").read_text(encoding="utf-8"))
+    assert report["arm_functions"] == 2
+    assert report["c_files"] == 3
 
 
 def test_cli_diff_exit_codes_for_match_and_mismatch(tmp_path, capsys) -> None:

@@ -22,6 +22,7 @@ from caronte.cfg import build_cfg
 from caronte.disasm import CpuMode
 from caronte.extractor import MemoryLayout
 from caronte.lifter import C_RUNTIME_HELPERS, LiftResult, lift_function
+from caronte.verifier import CARONTE_C_PREAMBLE
 
 
 class RecompilerError(Exception):
@@ -122,3 +123,54 @@ def emit_single_c_unit(result: RecompileResult, entry_address: int) -> str:
         "}",
     ])
     return "\n".join(lines) + "\n"
+
+
+def emit_split_c_units(
+    result: RecompileResult,
+    entry_address: int,
+    *,
+    functions_per_file: int = 500,
+) -> dict[str, str]:
+    """Divide las funciones ARM en varios .c con una cabecera compartida caronte_gen.h.
+
+    Decisión de proyecto: en juegos reales (como Echoes, ~114 MB en un solo .c),
+    separar en lotes de ~500 funciones permite compilar en paralelo con todos los
+    núcleos del PC o del NDK/compilador en Android usando mucha menos RAM.
+    """
+    if functions_per_file < 1:
+        raise RecompilerError(f"functions_per_file debe ser >= 1 (se recibió {functions_per_file}).")
+    if entry_address not in result.lifted_functions:
+        raise RecompilerError(
+            f"La función de entrada 0x{entry_address:08X} no está en las funciones ARM recompiladas."
+        )
+
+    addresses = sorted(result.lifted_functions)
+    header_lines = [
+        "#ifndef CARONTE_GEN_H",
+        "#define CARONTE_GEN_H",
+        "",
+        CARONTE_C_PREAMBLE,
+        C_RUNTIME_HELPERS,
+    ]
+    for addr in addresses:
+        header_lines.append(
+            f"void fn_{addr:08X}(CaronteCpu *cpu, uint8_t *mem, uint32_t mem_base, uint32_t mem_size);"
+        )
+    header_lines.extend(["", "#endif /* CARONTE_GEN_H */", ""])
+
+    files: dict[str, str] = {"caronte_gen.h": "\n".join(header_lines)}
+    for chunk_idx, start in enumerate(range(0, len(addresses), functions_per_file)):
+        chunk = addresses[start : start + functions_per_file]
+        body = ['#include "caronte_gen.h"', ""]
+        for addr in chunk:
+            body.append(result.lifted_functions[addr].c_code)
+        files[f"functions_{chunk_idx:03d}.c"] = "\n".join(body)
+
+    files["entry.c"] = (
+        '#include "caronte_gen.h"\n\n'
+        "void caronte_fn(CaronteCpu *cpu, uint8_t *mem, uint32_t mem_base, uint32_t mem_size) {\n"
+        f"    fn_{entry_address:08X}(cpu, mem, mem_base, mem_size);\n"
+        "}\n"
+    )
+    return files
+

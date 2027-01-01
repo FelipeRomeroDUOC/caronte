@@ -35,7 +35,7 @@ from caronte.kit import (
 )
 from caronte.pica_glsl import ShaderTranslateError, translate_vertex_shader_to_glsl
 from caronte.pica_shader import ShaderParseError, find_dvlb_offsets, parse_dvlb
-from caronte.recompiler import RecompilerError, emit_single_c_unit, recompile_text
+from caronte.recompiler import RecompilerError, emit_single_c_unit, emit_split_c_units, recompile_text
 from caronte.verifier import CARONTE_C_PREAMBLE
 from caronte.visual_diff import compare_images
 
@@ -165,8 +165,19 @@ def _cmd_apply(args: argparse.Namespace) -> int:
         if game.layout.text.address in result.lifted_functions
         else min(result.lifted_functions)
     )
-    c_unit = CARONTE_C_PREAMBLE + "\n" + emit_single_c_unit(result, entry_addr)
-    (out_dir / "functions.c").write_text(c_unit, encoding="utf-8")
+    if args.chunk_size < 0:
+        raise ValueError("--chunk-size debe ser >= 0.")
+    if args.chunk_size == 0:
+        c_unit = CARONTE_C_PREAMBLE + "\n" + emit_single_c_unit(result, entry_addr)
+        (out_dir / "functions.c").write_text(c_unit, encoding="utf-8")
+        c_files = ["functions.c"]
+    else:
+        src_dir = out_dir / "src"
+        src_dir.mkdir(parents=True, exist_ok=True)
+        units = emit_split_c_units(result, entry_addr, functions_per_file=args.chunk_size)
+        for rel_name, content in units.items():
+            (src_dir / rel_name).write_text(content, encoding="utf-8")
+        c_files = sorted(f"src/{name}" for name in units if name.endswith(".c"))
 
     translated_shaders = 0
     skipped_shaders: list[dict[str, str]] = []
@@ -192,6 +203,7 @@ def _cmd_apply(args: argparse.Namespace) -> int:
         "total_instructions": total_insns,
         "translated_instructions": total_insns - unsupported_insns,
         "unsupported_instructions": unsupported_insns,
+        "c_files": len(c_files),
         "shaders_translated": translated_shaders,
         "shaders_skipped": skipped_shaders,
     }
@@ -252,6 +264,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_apply.add_argument("kit", help="Ruta a la carpeta del kit o archivo .crtkit.")
     p_apply.add_argument("-o", "--output", required=True, help="Carpeta donde escribir la salida.")
     p_apply.add_argument("--min-run", type=int, default=2, help="Mínimo de punteros seguidos en discovery.")
+    p_apply.add_argument(
+        "--chunk-size",
+        type=int,
+        default=500,
+        help="Funciones por archivo .c (0 genera un único functions.c).",
+    )
     p_apply.set_defaults(handler=_cmd_apply)
 
     p_diff = sub.add_parser("diff", help="Compara dos capturas PNG usando SSIM y PSNR.")

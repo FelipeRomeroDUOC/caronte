@@ -5,9 +5,24 @@ enlazadas entre sí, genera una unidad C real con emit_single_c_unit y comprueba
 que registros, pila, banderas y RAM coincidan bit a bit con Unicorn.
 """
 
+import subprocess
+
 from caronte.extractor import CodeSection, MemoryLayout
-from caronte.recompiler import RecompilerError, emit_single_c_unit, recompile_text
-from caronte.verifier import CpuState, Snapshot, verify_candidate
+from caronte.recompiler import (
+    RecompilerError,
+    emit_single_c_unit,
+    emit_split_c_units,
+    recompile_text,
+)
+from caronte.verifier import (
+    CPSR_NZCV_MASK,
+    CpuState,
+    Snapshot,
+    _find_c_compiler,
+    _run_compiled_candidate,
+    run_unicorn_reference,
+    verify_candidate,
+)
 
 import pytest
 
@@ -146,3 +161,73 @@ def test_marks_unresolved_external_bl_and_indirect_blx_honestly() -> None:
 
     with pytest.raises(RecompilerError, match="no está"):
         emit_single_c_unit(result, 0x00999999)
+
+
+def test_emit_split_c_units_compiles_and_matches_unicorn(tmp_path) -> None:
+    # Tres funciones ARM enlazadas (A -> B -> C) emitidas en archivos separados.
+    code = bytes.fromhex(
+        "10 40 2D E9  "  # 0x100000: push {r4, lr}
+        "01 40 A0 E1  "  # 0x100004: mov  r4, r1
+        "01 00 00 EB  "  # 0x100008: bl   0x100014 (B)
+        "04 00 80 E0  "  # 0x10000C: add  r0, r0, r4
+        "10 80 BD E8  "  # 0x100010: pop  {r4, pc}
+        "00 40 2D E9  "  # 0x100014: push {lr}
+        "01 00 00 EB  "  # 0x100018: bl   0x100024 (C)
+        "01 00 80 E2  "  # 0x10001C: add  r0, r0, #1
+        "00 80 BD E8  "  # 0x100020: pop  {pc}
+        "0A 00 80 E2  "  # 0x100024: add  r0, r0, #10
+        "1E FF 2F E1"    # 0x100028: bx   lr
+    )
+    result = recompile_text(code, _layout(0x00100000, len(code)))
+    units = emit_split_c_units(result, 0x00100000, functions_per_file=1)
+
+    assert sorted(units) == [
+        "caronte_gen.h",
+        "entry.c",
+        "functions_000.c",
+        "functions_001.c",
+        "functions_002.c",
+    ]
+    for name, content in units.items():
+        (tmp_path / name).write_text(content, encoding="utf-8")
+
+    compiler = _find_c_compiler()
+    obj_files = []
+    for name in sorted(units):
+        if not name.endswith(".c"):
+            continue
+        obj_path = tmp_path / f"{name}.o"
+        proc = subprocess.run(
+            [compiler, "-c", "-fPIC", "-O1", "-std=c11", "-ffp-contract=off", "-o", str(obj_path), str(tmp_path / name)],
+            capture_output=True,
+            text=True,
+        )
+        assert proc.returncode == 0, proc.stderr or proc.stdout
+        obj_files.append(str(obj_path))
+
+    so_path = tmp_path / "split.so"
+    link = subprocess.run(
+        [compiler, "-shared", "-o", str(so_path), *obj_files, "-lm"],
+        capture_output=True,
+        text=True,
+    )
+    assert link.returncode == 0, link.stderr or link.stdout
+
+    snap = _snapshot(code, regs={0: 5, 1: 7, 4: 0xDEAD1234, 13: 0x00100800})
+    expected_cpu, expected_mem = run_unicorn_reference(snap)
+    actual_cpu, actual_mem = _run_compiled_candidate(so_path, snap)
+
+    assert actual_cpu.regs[:15] == expected_cpu.regs[:15]
+    assert actual_cpu.s == expected_cpu.s
+    assert (actual_cpu.cpsr & CPSR_NZCV_MASK) == (expected_cpu.cpsr & CPSR_NZCV_MASK)
+    assert actual_mem == expected_mem
+
+
+def test_emit_split_c_units_rejects_invalid_chunk_size_or_entry() -> None:
+    code = bytes.fromhex("1E FF 2F E1")  # bx lr
+    result = recompile_text(code, _layout(0x00100000, len(code)))
+
+    with pytest.raises(RecompilerError, match="functions_per_file"):
+        emit_split_c_units(result, 0x00100000, functions_per_file=0)
+    with pytest.raises(RecompilerError, match="no está"):
+        emit_split_c_units(result, 0x00999999, functions_per_file=1)
