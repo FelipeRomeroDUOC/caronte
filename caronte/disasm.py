@@ -88,7 +88,14 @@ class TextAnalysis:
     return_count: int
 
 
-def _create_disassembler(mode: CpuMode) -> Cs:
+def create_disassembler(mode: CpuMode, *, skipdata: bool = True) -> Cs:
+    """Crea una instancia de Capstone configurada para ARMv6 o Thumb.
+
+    Decisión de proyecto: centralizar aquí la creación de Capstone para que
+    módulos como cfg.py reutilicen una única configuración (Regla 3). El efecto
+    práctico de skipdata=False en el análisis de flujo (CFG) es que un camino
+    se detiene al instante si cae en bytes que no son instrucciones válidas.
+    """
     if mode not in _MODE_FLAGS:
         raise DisasmError(f"Modo de CPU no soportado: '{mode}'. Usa 'arm' o 'thumb'.")
     disassembler = Cs(CS_ARCH_ARM, _MODE_FLAGS[mode])
@@ -96,11 +103,33 @@ def _create_disassembler(mode: CpuMode) -> Cs:
     # reales de Capstone en vez de analizar texto con expresiones regulares.
     # Efecto práctico: evita falsos positivos con instrucciones condicionales.
     disassembler.detail = True
-    # Decisión: habilitar skipdata porque los binarios de 3DS mezclan constantes
-    # (literal pools) dentro de '.text'. Efecto práctico: un bloque de datos no
-    # detiene el análisis del resto del ejecutable.
-    disassembler.skipdata = True
+    # Decisión: en barridos lineales se activa skipdata porque 3DS mezcla
+    # constantes (literal pools) en '.text', evitando que el análisis se corte.
+    disassembler.skipdata = skipdata
     return disassembler
+
+
+def _create_disassembler(mode: CpuMode) -> Cs:
+    return create_disassembler(mode, skipdata=True)
+
+
+def iter_instructions_from(
+    disassembler: Cs,
+    code: bytes,
+    base_address: int,
+    start_address: int,
+    end_address: int,
+):
+    """Itera instrucciones decodificables desde start_address hasta end_address.
+
+    Decisión de rendimiento: entregar un flujo continuo de Capstone por bloque
+    en vez de invocarlo instrucción por instrucción. Efecto práctico: acelera
+    varias veces el recorrido CFG sobre juegos comerciales grandes como Echoes.
+    """
+    start_offset, end_offset = _validate_range(
+        code, base_address, start_address, end_address - start_address
+    )
+    return disassembler.disasm(code[start_offset:end_offset], start_address)
 
 
 def _validate_range(
