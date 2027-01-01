@@ -1,0 +1,34 @@
+# ROMs, dumps y claves (nunca deben entrar al repositorio público)
+*.3ds
+*.cci
+*.cia
+*.3dsx
+*.cxi
+*.cfa
+*.ncch
+*.ncsd
+*.code
+*.bin
+*.key
+*.keys
+boot9*
+aes_keys*
+seeddb*
+roms/
+exefs/
+romfs/
+
+# Salidas locales y caché de herramientas
+build/
+out/
+local/
+dist/
+*.so
+*.dll
+*.dylib
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
