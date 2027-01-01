@@ -144,11 +144,11 @@ def test_reports_unsupported_instructions_honestly() -> None:
     ]
 
 
-def test_rejects_out_of_bounds_and_unsupported_thumb_mode() -> None:
+def test_rejects_out_of_bounds_and_invalid_mode() -> None:
     code = bytes.fromhex("1E FF 2F E1")
 
-    with pytest.raises(LifterError, match="thumb"):
-        lift_function(code, 0x00100000, 0x00100000, 4, mode="thumb")
+    with pytest.raises(LifterError, match="Modo inválido"):
+        lift_function(code, 0x00100000, 0x00100000, 4, mode="arm64")  # type: ignore[arg-type]
 
     with pytest.raises(LifterError, match="excede"):
         lift_function(code, 0x00100000, 0x00100000, 16)
@@ -644,5 +644,95 @@ void caronte_svc(CaronteCpu *cpu, uint8_t *mem, uint32_t mem_base, uint32_t mem_
     lib.caronte_fn(ctypes.byref(cpu), mem, 0x00100000, 0x100)
     assert cpu.r[0] == 0x101
     assert cpu.r[1] == 42
+
+
+def test_lifts_thumb_arithmetic_flags_and_branch() -> None:
+    import struct
+
+    # Bucle Thumb: movs r2,#0; cmp r0,#0; beq +end; adds r2,r2,r1; subs r0,#1; bne loop; lsls r0,r2,#1; bx lr
+    loop_code = struct.pack("<HHHHHHHH", 0x2200, 0x2800, 0xD003, 0x1852, 0x3801, 0xD1FC, 0x0050, 0x4770)
+    lifted = lift_function(loop_code, 0x00100000, 0x00100000, len(loop_code), mode="thumb")
+    assert lifted.fully_lifted is True, lifted.unsupported
+
+    for n, val in [(0, 9), (4, 7)]:
+        mem = bytearray(0x100)
+        mem[: len(loop_code)] = loop_code
+        regs = [0] * 16
+        regs[0], regs[1] = n, val
+        snap = Snapshot(mode="thumb", start_address=0x00100000, initial_cpu=CpuState(regs=tuple(regs)), mem_base=0x00100000, initial_mem=bytes(mem))
+        ver = verify_candidate(snap, lifted.c_code, check_flags=True)
+        assert ver.passed is True, ver.format_feedback()
+
+    # Operaciones de bits y shifts (2 y 3 operandos) + movs reg,reg (ARM_INS_MOVS): orrs, bics, mvns, lsrs, asrs, lsls, movs
+    bit_code = struct.pack("<HHHHHHHH", 0x4308, 0x4388, 0x43C8, 0x0889, 0x108A, 0x4088, 0x0003, 0x4770)
+    lifted_bits = lift_function(bit_code, 0x00100000, 0x00100000, len(bit_code), mode="thumb")
+    assert lifted_bits.fully_lifted is True, lifted_bits.unsupported
+    mem2 = bytearray(0x100)
+    mem2[: len(bit_code)] = bit_code
+    regs2 = [0] * 16
+    regs2[0], regs2[1] = 0x123400FF, 0x80000010
+    snap2 = Snapshot(mode="thumb", start_address=0x00100000, initial_cpu=CpuState(regs=tuple(regs2)), mem_base=0x00100000, initial_mem=bytes(mem2))
+    ver2 = verify_candidate(snap2, lifted_bits.c_code, check_flags=True)
+    assert ver2.passed is True, ver2.format_feedback()
+
+
+def test_lifts_thumb_pc_relative_aligned_and_unaligned() -> None:
+    import struct
+
+    # 0x100002 (desalineado a 2B): ldr r0,[pc,#8] -> 0x10000C
+    # 0x100004 (alineado a 4B):    adr r1,#8        -> 0x100010
+    # 0x100006 (desalineado a 2B): ldr r2,[pc,#8] -> 0x100010
+    code = struct.pack("<HHHHH", 0x2300, 0x4802, 0xA102, 0x4A02, 0x4770)
+    mem = bytearray(0x100)
+    mem[: len(code)] = code
+    struct.pack_into("<II", mem, 0x0C, 0xCAFEBABE, 0x13579BDF)
+
+    lifted = lift_function(bytes(mem), 0x00100000, 0x00100000, len(code), mode="thumb")
+    assert lifted.fully_lifted is True, lifted.unsupported
+
+    snap = Snapshot(mode="thumb", start_address=0x00100000, initial_cpu=CpuState(regs=(0,) * 16), mem_base=0x00100000, initial_mem=bytes(mem))
+    ver = verify_candidate(snap, lifted.c_code, check_flags=True)
+    assert ver.passed is True, ver.format_feedback()
+
+
+def test_lifts_thumb_stack_stm_ldm_and_bl() -> None:
+    import struct
+
+    # 0x100000: push {r4,lr}; stm r1!,{r0,r2}; bl 0x100010; ldm r3!,{r2,r4}; adds r0,r0,r2; pop {r4,pc}
+    # 0x100010: adds r0,#5; bx lr
+    code = struct.pack("<HHHHHHHHHH", 0xB510, 0xC105, 0xF000, 0xF804, 0xCB14, 0x1880, 0xBD10, 0x0000, 0x3005, 0x4770)
+    fn_main = lift_function(code, 0x00100000, 0x00100000, len(code), mode="thumb", func_name="fn_00100000", known_functions={0x00100000, 0x00100010}, include_helpers=False)
+    fn_sub = lift_function(code, 0x00100000, 0x00100010, len(code) - 0x10, mode="thumb", func_name="fn_00100010", known_functions={0x00100000, 0x00100010}, include_helpers=False)
+    assert fn_main.fully_lifted is True, fn_main.unsupported
+    assert fn_sub.fully_lifted is True, fn_sub.unsupported
+
+    from caronte.lifter import C_RUNTIME_HELPERS
+    unit = (
+        C_RUNTIME_HELPERS
+        + "\nvoid fn_00100010(CaronteCpu *cpu, uint8_t *mem, uint32_t mem_base, uint32_t mem_size);\n"
+        + fn_main.c_code
+        + fn_sub.c_code
+        + "void caronte_fn(CaronteCpu *cpu, uint8_t *mem, uint32_t mem_base, uint32_t mem_size) { fn_00100000(cpu, mem, mem_base, mem_size); }\n"
+    )
+    mem = bytearray(0x200)
+    mem[: len(code)] = code
+    struct.pack_into("<II", mem, 0x80, 100, 200)
+    regs = [0] * 16
+    regs[0], regs[1], regs[2], regs[3], regs[4], regs[13] = 10, 0x00100060, 20, 0x00100080, 0xDEAD, 0x00100180
+    snap = Snapshot(mode="thumb", start_address=0x00100000, initial_cpu=CpuState(regs=tuple(regs)), mem_base=0x00100000, initial_mem=bytes(mem))
+    ver = verify_candidate(snap, unit, check_flags=True)
+    assert ver.passed is True, ver.format_feedback()
+
+
+def test_thumb_reports_unsupported_indirect_blx_honestly() -> None:
+    import struct
+
+    code = struct.pack("<HH", 0x4798, 0x4770)  # blx r3 ; bx lr
+    lifted = lift_function(code, 0x00100000, 0x00100000, len(code), mode="thumb")
+    assert lifted.fully_lifted is False
+    assert [(u.address, u.mnemonic, u.op_str) for u in lifted.unsupported] == [
+        (0x00100000, "blx", "r3"),
+    ]
+
 
 

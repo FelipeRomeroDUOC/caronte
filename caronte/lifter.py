@@ -38,11 +38,13 @@ from capstone.arm import (
     ARM_CC_VS,
     ARM_INS_ADC,
     ARM_INS_ADD,
+    ARM_INS_ADR,
     ARM_INS_AND,
     ARM_INS_ASR,
     ARM_INS_B,
     ARM_INS_BIC,
     ARM_INS_BL,
+    ARM_INS_BLX,
     ARM_INS_BX,
     ARM_INS_CLREX,
     ARM_INS_CMN,
@@ -66,6 +68,7 @@ from capstone.arm import (
     ARM_INS_LSR,
     ARM_INS_MLA,
     ARM_INS_MOV,
+    ARM_INS_MOVS,
     ARM_INS_MRC,
     ARM_INS_MUL,
     ARM_INS_MVN,
@@ -425,13 +428,20 @@ class LiftResult:
     unsupported: list[UnsupportedInstruction]
 
 
-def _reg_expr(reg_id: int, insn_addr: int) -> str | None:
+def _pc_value(insn_addr: int, mode: CpuMode = "arm") -> int:
+    # En Thumbv6 las lecturas PC-relative truncan a múltiplo de 4 (Align(addr+4, 4));
+    # en ARMv6 siempre equivalen a addr + 8.
+    if mode == "thumb":
+        return (insn_addr + 4) & ~3
+    return insn_addr + 8
+
+
+def _reg_expr(reg_id: int, insn_addr: int, mode: CpuMode = "arm") -> str | None:
     index = _REG_TO_INDEX.get(reg_id)
     if index is None:
         return None
-    # En modo ARMv6, leer PC (r15) siempre devuelve la dirección actual + 8.
     if index == 15:
-        return f"0x{(insn_addr + 8) & 0xFFFFFFFF:08X}u"
+        return f"0x{_pc_value(insn_addr, mode) & 0xFFFFFFFF:08X}u"
     return f"cpu->r[{index}]"
 
 
@@ -447,15 +457,15 @@ def _shift_code(shift_type: int) -> int | None:
     return None
 
 
-def _operand_expr(op, insn_addr: int) -> tuple[str, str] | None:
-    """Devuelve (expresión_valor, expresión_carry) para un operando ARMv6."""
+def _operand_expr(op, insn_addr: int, mode: CpuMode = "arm") -> tuple[str, str] | None:
+    """Devuelve (expresión_valor, expresión_carry) para un operando ARMv6/Thumb."""
     carry_init = "((cpu->cpsr >> 29) & 1u)"
     if op.type == ARM_OP_IMM:
         value = op.imm & 0xFFFFFFFF
         return f"0x{value:08X}u", carry_init
 
     if op.type == ARM_OP_REG:
-        base = _reg_expr(op.reg, insn_addr)
+        base = _reg_expr(op.reg, insn_addr, mode)
         if base is None:
             return None
         if op.shift.type == ARM_SFT_INVALID:
@@ -464,7 +474,7 @@ def _operand_expr(op, insn_addr: int) -> tuple[str, str] | None:
         if code is None:
             return None
         if op.shift.type in (ARM_SFT_LSL_REG, ARM_SFT_LSR_REG, ARM_SFT_ASR_REG, ARM_SFT_ROR_REG):
-            shift_reg = _reg_expr(op.shift.value, insn_addr)
+            shift_reg = _reg_expr(op.shift.value, insn_addr, mode)
             if shift_reg is None:
                 return None
             amount_expr = f"({shift_reg} & 0xFFu)"
@@ -749,12 +759,21 @@ def _translate_instruction(
     known_functions: set[int] | None = None,
     visited_addresses: set[int] | None = None,
     allow_svc_hooks: bool = False,
+    mode: CpuMode = "arm",
 ) -> tuple[list[str] | None, UnsupportedInstruction | None]:
     ops = insn.operands
     addr = insn.address
 
     if insn.id in _VFP_INSN_IDS:
         return _translate_vfp_instruction(insn)
+
+    if insn.id == ARM_INS_ADR:
+        if len(ops) == 2 and ops[0].type == ARM_OP_REG and ops[1].type == ARM_OP_IMM:
+            rd_idx = _REG_TO_INDEX.get(ops[0].reg)
+            if rd_idx is not None and rd_idx != 15:
+                target = (_pc_value(addr, mode) + ops[1].imm) & 0xFFFFFFFF
+                return [f"cpu->r[{rd_idx}] = 0x{target:08X}u;"], None
+        return None, _unsupported(insn, "forma de adr no soportada")
 
     if insn.id == ARM_INS_NOP or (insn.id == ARM_INS_HINT and insn.mnemonic == "nop"):
         # En ARMv6, 0xE320F000 se decodifica como ARM_INS_HINT con mnemonic 'nop'.
@@ -870,7 +889,7 @@ def _translate_instruction(
         returns = False
         for slot, idx in enumerate(reg_indices):
             if is_store:
-                val_expr = f"0x{(addr + 8) & 0xFFFFFFFF:08X}u" if idx == 15 else f"cpu->r[{idx}]"
+                val_expr = f"0x{_pc_value(addr, mode) & 0xFFFFFFFF:08X}u" if idx == 15 else f"cpu->r[{idx}]"
                 lines.append(f"caronte_write_u32(mem, mem_base, _base + {slot * 4}u, {val_expr});")
             elif idx == 15:
                 # En ARMv6, cargar PC desde ldm equivale a retornar de la función.
@@ -1018,7 +1037,7 @@ def _translate_instruction(
         if len(ops) != 2 or ops[0].type != ARM_OP_REG:
             return None, _unsupported(insn, "forma de extensión/rev no soportada")
         rd_idx = _REG_TO_INDEX.get(ops[0].reg)
-        src = _operand_expr(ops[1], addr)
+        src = _operand_expr(ops[1], addr, mode)
         if rd_idx is None or rd_idx == 15 or src is None:
             return None, _unsupported(insn, "operandos de extensión/rev no soportados")
         val_expr = src[0]
@@ -1058,17 +1077,18 @@ def _translate_instruction(
             return None, _unsupported(insn, f"salto fuera de la función hacia 0x{target:08X}")
         return None, _unsupported(insn, "salto b no soportado")
 
-    if insn.id == ARM_INS_BL:
+    if insn.id in (ARM_INS_BL, ARM_INS_BLX):
         if len(ops) == 1 and ops[0].type == ARM_OP_IMM:
             target = ops[0].imm & 0xFFFFFFFF
             if known_functions is not None and target in known_functions:
-                # En ARMv6, bl guarda la dirección de retorno (addr + 4) en lr (r14).
+                # En Thumb, lr conserva el bit 0 en 1 para indicar retorno en estado Thumb.
+                ret_addr = (addr + insn.size) | (1 if mode == "thumb" else 0)
                 return [
-                    f"cpu->r[14] = 0x{(addr + 4) & 0xFFFFFFFF:08X}u;",
+                    f"cpu->r[14] = 0x{ret_addr & 0xFFFFFFFF:08X}u;",
                     f"fn_{target:08X}(cpu, mem, mem_base, mem_size);",
                 ], None
-            return None, _unsupported(insn, f"llamada bl a destino desconocido 0x{target:08X}")
-        return None, _unsupported(insn, "llamada bl no soportada")
+            return None, _unsupported(insn, f"llamada {insn.mnemonic} a destino desconocido 0x{target:08X}")
+        return None, _unsupported(insn, f"llamada {insn.mnemonic} no soportada")
 
     if insn.id == ARM_INS_PUSH:
         reg_indices = [_REG_TO_INDEX.get(op.reg) for op in ops if op.type == ARM_OP_REG]
@@ -1076,7 +1096,7 @@ def _translate_instruction(
             return None, _unsupported(insn, "lista de registros push no soportada")
         lines = [f"uint32_t _sp = cpu->r[13] - {4 * len(reg_indices)}u;"]
         for slot, idx in enumerate(reg_indices):
-            val_expr = f"0x{(addr + 8) & 0xFFFFFFFF:08X}u" if idx == 15 else f"cpu->r[{idx}]"
+            val_expr = f"0x{_pc_value(addr, mode) & 0xFFFFFFFF:08X}u" if idx == 15 else f"cpu->r[{idx}]"
             lines.append(f"caronte_write_u32(mem, mem_base, _sp + {slot * 4}u, {val_expr});")
         lines.append("cpu->r[13] = _sp;")
         return lines, None
@@ -1105,13 +1125,13 @@ def _translate_instruction(
         if rd_idx is None or rd_idx == 15:
             return None, _unsupported(insn, "destino de memoria no soportado")
         mem_op = ops[1].mem
-        base_expr = _reg_expr(mem_op.base, addr)
+        base_expr = _reg_expr(mem_op.base, addr, mode)
         base_idx = _REG_TO_INDEX.get(mem_op.base)
         if base_expr is None or base_idx is None:
             return None, _unsupported(insn, "registro base de memoria no soportado")
 
         if mem_op.index:
-            idx_expr = _reg_expr(mem_op.index, addr)
+            idx_expr = _reg_expr(mem_op.index, addr, mode)
             if idx_expr is None:
                 return None, _unsupported(insn, "registro índice de memoria no soportado")
             shift_part = idx_expr
@@ -1139,7 +1159,7 @@ def _translate_instruction(
             lines.append(f"{helper}(mem, mem_base, _addr, cpu->r[{rd_idx}]);")
 
         if post_indexed:
-            post_op = _operand_expr(ops[2], addr)
+            post_op = _operand_expr(ops[2], addr, mode)
             if post_op is None:
                 return None, _unsupported(insn, "offset post-indexado no soportado")
             post_sign = "-" if ops[2].subtracted else "+"
@@ -1151,36 +1171,59 @@ def _translate_instruction(
             lines.append(f"cpu->r[{rd_idx}] = _val;")
         return lines, None
 
-    if insn.id in (ARM_INS_MOV, ARM_INS_MVN, ARM_INS_LSL, ARM_INS_LSR, ARM_INS_ASR, ARM_INS_ROR):
-        if (
-            len(ops) == 3
-            and insn.id in (ARM_INS_LSL, ARM_INS_LSR, ARM_INS_ASR, ARM_INS_ROR)
-            and all(op.type == ARM_OP_REG for op in ops)
-        ):
-            rd_idx = _REG_TO_INDEX.get(ops[0].reg)
-            lhs = _reg_expr(ops[1].reg, addr)
-            rhs = _reg_expr(ops[2].reg, addr)
-            if rd_idx is None or rd_idx == 15 or lhs is None or rhs is None:
-                return None, _unsupported(insn, "operando de shift de 3 registros no soportado")
+    if insn.id in (ARM_INS_MOV, ARM_INS_MOVS, ARM_INS_MVN, ARM_INS_LSL, ARM_INS_LSR, ARM_INS_ASR, ARM_INS_ROR):
+        if insn.id in (ARM_INS_LSL, ARM_INS_LSR, ARM_INS_ASR, ARM_INS_ROR):
             shift_code = {
                 ARM_INS_LSL: 1,
                 ARM_INS_LSR: 2,
                 ARM_INS_ASR: 3,
                 ARM_INS_ROR: 4,
             }[insn.id]
-            lines = [
-                "uint32_t _c = (cpu->cpsr >> 29) & 1u; (void)_c;",
-                # En ARMv6, un desplazamiento por registro usa únicamente el byte bajo (bits 7..0).
-                f"uint32_t _res = caronte_shift_val({lhs}, {shift_code}, ({rhs}) & 0xFFu, &_c);",
-                f"cpu->r[{rd_idx}] = _res;",
-            ]
-            if insn.update_flags:
-                lines.append("caronte_set_nzc(cpu, _res, _c);")
-            return lines, None
+            if len(ops) == 3 and ops[0].type == ARM_OP_REG and ops[1].type == ARM_OP_REG:
+                rd_idx = _REG_TO_INDEX.get(ops[0].reg)
+                lhs = _reg_expr(ops[1].reg, addr, mode)
+                if ops[2].type == ARM_OP_REG:
+                    rhs = _reg_expr(ops[2].reg, addr, mode)
+                    amt_expr = f"({rhs}) & 0xFFu" if rhs is not None else None
+                elif ops[2].type == ARM_OP_IMM:
+                    amt_expr = f"{ops[2].imm & 0xFF}u"
+                else:
+                    amt_expr = None
+                if rd_idx is None or rd_idx == 15 or lhs is None or amt_expr is None:
+                    return None, _unsupported(insn, "operando de shift de 3 operandos no soportado")
+                lines = [
+                    "uint32_t _c = (cpu->cpsr >> 29) & 1u; (void)_c;",
+                    # En ARMv6/Thumb, un desplazamiento por registro usa únicamente el byte bajo (bits 7..0).
+                    f"uint32_t _res = caronte_shift_val({lhs}, {shift_code}, {amt_expr}, &_c);",
+                    f"cpu->r[{rd_idx}] = _res;",
+                ]
+                if insn.update_flags:
+                    lines.append("caronte_set_nzc(cpu, _res, _c);")
+                return lines, None
+            if len(ops) == 2 and ops[0].type == ARM_OP_REG and mode == "thumb":
+                rd_idx = _REG_TO_INDEX.get(ops[0].reg)
+                lhs = _reg_expr(ops[0].reg, addr, mode)
+                if ops[1].type == ARM_OP_REG:
+                    rhs = _reg_expr(ops[1].reg, addr, mode)
+                    amt_expr = f"({rhs}) & 0xFFu" if rhs is not None else None
+                elif ops[1].type == ARM_OP_IMM:
+                    amt_expr = f"{ops[1].imm & 0xFF}u"
+                else:
+                    amt_expr = None
+                if rd_idx is None or rd_idx == 15 or lhs is None or amt_expr is None:
+                    return None, _unsupported(insn, "operando de shift Thumb no soportado")
+                lines = [
+                    "uint32_t _c = (cpu->cpsr >> 29) & 1u; (void)_c;",
+                    f"uint32_t _res = caronte_shift_val({lhs}, {shift_code}, {amt_expr}, &_c);",
+                    f"cpu->r[{rd_idx}] = _res;",
+                ]
+                if insn.update_flags:
+                    lines.append("caronte_set_nzc(cpu, _res, _c);")
+                return lines, None
         if len(ops) != 2 or ops[0].type != ARM_OP_REG:
             return None, _unsupported(insn, "forma de mov/shift no soportada")
         rd_idx = _REG_TO_INDEX.get(ops[0].reg)
-        src = _operand_expr(ops[1], addr)
+        src = _operand_expr(ops[1], addr, mode)
         if rd_idx is None or rd_idx == 15 or src is None:
             return None, _unsupported(insn, "operando de mov/shift no soportado")
         val_expr, carry_expr = src
@@ -1196,8 +1239,8 @@ def _translate_instruction(
     if insn.id in (ARM_INS_CMP, ARM_INS_CMN, ARM_INS_TST, ARM_INS_TEQ):
         if len(ops) != 2 or ops[0].type != ARM_OP_REG:
             return None, _unsupported(insn, "forma de comparación no soportada")
-        lhs = _reg_expr(ops[0].reg, addr)
-        rhs = _operand_expr(ops[1], addr)
+        lhs = _reg_expr(ops[0].reg, addr, mode)
+        rhs = _operand_expr(ops[1], addr, mode)
         if lhs is None or rhs is None:
             return None, _unsupported(insn, "operando de comparación no soportado")
         rhs_val, rhs_carry = rhs
@@ -1223,11 +1266,17 @@ def _translate_instruction(
         ARM_INS_EOR,
         ARM_INS_BIC,
     ):
-        if len(ops) != 3 or ops[0].type != ARM_OP_REG or ops[1].type != ARM_OP_REG:
+        if len(ops) == 3 and ops[0].type == ARM_OP_REG and ops[1].type == ARM_OP_REG:
+            rd_idx = _REG_TO_INDEX.get(ops[0].reg)
+            lhs = _reg_expr(ops[1].reg, addr, mode)
+            rhs = _operand_expr(ops[2], addr, mode)
+        elif len(ops) == 2 and ops[0].type == ARM_OP_REG:
+            # En Thumb, Capstone emite formas de 2 operandos (p. ej. subs r0, #1 o orrs r0, r1).
+            rd_idx = _REG_TO_INDEX.get(ops[0].reg)
+            lhs = _reg_expr(ops[0].reg, addr, mode)
+            rhs = _operand_expr(ops[1], addr, mode)
+        else:
             return None, _unsupported(insn, "forma aritmética/lógica no soportada")
-        rd_idx = _REG_TO_INDEX.get(ops[0].reg)
-        lhs = _reg_expr(ops[1].reg, addr)
-        rhs = _operand_expr(ops[2], addr)
         if rd_idx is None or rd_idx == 15 or lhs is None or rhs is None:
             return None, _unsupported(insn, "operando aritmético/lógico no soportado")
         rhs_val, rhs_carry = rhs
@@ -1346,6 +1395,7 @@ def _collect_reachable_function_instructions(
     end_address: int,
     known_functions: set[int] | None = None,
     switch_tables: dict[int, tuple[int, list[int]]] | None = None,
+    mode: CpuMode = "arm",
 ) -> list:
     """Recorre solo las instrucciones alcanzables dentro del rango de la función.
 
@@ -1353,7 +1403,7 @@ def _collect_reachable_function_instructions(
     cruzar hacia otra función conocida (tail call) evita mezclar literal pools
     ni fusionar funciones vecinas en el modo multi-función.
     """
-    disassembler = create_disassembler("arm", skipdata=False)
+    disassembler = create_disassembler(mode, skipdata=False)
     visited: dict[int, object] = {}
     queue: deque[int] = deque([start_address])
     queued: set[int] = {start_address}
@@ -1368,7 +1418,11 @@ def _collect_reachable_function_instructions(
 
             unconditional = insn.cc in (ARM_CC_AL, ARM_CC_INVALID)
             stop = False
-            sw = _detect_switch_table(prev_insn, insn, code, base_address, start_address, end_address)
+            sw = (
+                _detect_switch_table(prev_insn, insn, code, base_address, start_address, end_address)
+                if mode == "arm"
+                else None
+            )
             if sw is not None:
                 if switch_tables is not None:
                     switch_tables[insn.address] = sw
@@ -1417,15 +1471,15 @@ def lift_function(
     include_helpers: bool = True,
     allow_svc_hooks: bool = False,
 ) -> LiftResult:
-    """Traduce una función ARMv6 a C compatible con verifier.py.
+    """Traduce una función ARMv6 o Thumb a C compatible con verifier.py.
 
     Si size es None, recorre hasta los retornos reales dentro de todo '.code'
     (sin cortes artificiales de ventana). Efecto práctico: permite traducir
     funciones completas de cualquier tamaño en modo multi-función.
     """
-    if mode != "arm":
+    if mode not in ("arm", "thumb"):
         raise LifterError(
-            f"El traductor determinista v1 solo soporta modo 'arm' (se recibió '{mode}')."
+            f"Modo inválido para el traductor determinista: '{mode}' (se esperaba 'arm' o 'thumb')."
         )
     if start_address < base_address:
         raise LifterError(
@@ -1450,6 +1504,7 @@ def lift_function(
             end_address,
             known_functions=known_functions,
             switch_tables=switch_tables,
+            mode=mode,
         )
     except DisasmError as exc:
         raise LifterError(str(exc)) from exc
@@ -1482,6 +1537,7 @@ def lift_function(
                 known_functions=known_functions,
                 visited_addresses=visited_addresses,
                 allow_svc_hooks=allow_svc_hooks,
+                mode=mode,
             )
         if error is not None:
             unsupported.append(error)

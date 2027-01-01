@@ -69,8 +69,12 @@ def recompile_text(
 
     lifted_functions: dict[int, LiftResult] = {}
     missing_mnemonic_counts: Counter[str] = Counter()
+    # Compartir ambos conjuntos permite resolver llamadas directas bl/blx entre ARM y Thumb.
+    all_functions = arm_functions | thumb_functions
 
-    for func_addr in sorted(arm_functions):
+    for func_addr, mode in sorted(
+        [(addr, "arm") for addr in arm_functions] + [(addr, "thumb") for addr in thumb_functions]
+    ):
         # Límite real: hasta el final de '.text' (los retornos y tail calls cortan antes).
         max_size = text_end - func_addr
         res = lift_function(
@@ -78,9 +82,9 @@ def recompile_text(
             text_start,
             func_addr,
             max_size,
-            mode="arm",
+            mode=mode,  # type: ignore[arg-type]
             func_name=f"fn_{func_addr:08X}",
-            known_functions=arm_functions,
+            known_functions=all_functions,
             include_helpers=False,
         )
         lifted_functions[func_addr] = res

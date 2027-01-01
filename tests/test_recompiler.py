@@ -231,3 +231,29 @@ def test_emit_split_c_units_rejects_invalid_chunk_size_or_entry() -> None:
         emit_split_c_units(result, 0x00100000, functions_per_file=0)
     with pytest.raises(RecompilerError, match="no está"):
         emit_split_c_units(result, 0x00999999, functions_per_file=1)
+
+
+def test_recompiles_arm_to_thumb_interworking_blx() -> None:
+    import struct
+
+    # 0x100000 (ARM):   stmdb sp!, {lr}; blx 0x100010; adds r0, r0, #3; ldm sp!, {pc}
+    # 0x100010 (Thumb): adds r0, #7; lsls r0, r0, #1; bx lr
+    arm_code = struct.pack("<IIII", 0xE92D4000, 0xFA000001, 0xE2900003, 0xE8BD8000)
+    thumb_code = struct.pack("<HHH", 0x3007, 0x0040, 0x4770)
+    code = arm_code + thumb_code
+
+    result = recompile_text(
+        code,
+        _layout(0x00100000, len(code)),
+        entry_points=[(0x00100000, "arm"), (0x00100010, "thumb")],
+    )
+    assert result.arm_functions == {0x00100000}
+    assert result.thumb_functions == {0x00100010}
+    assert result.fully_lifted_count == 2, [
+        (hex(a), r.unsupported) for a, r in result.lifted_functions.items() if not r.fully_lifted
+    ]
+
+    c_unit = emit_single_c_unit(result, 0x00100000)
+    snap = _snapshot(code, regs={0: 5, 13: 0x00100800})
+    ver = verify_candidate(snap, c_unit, check_flags=True)
+    assert ver.passed is True, ver.format_feedback()
