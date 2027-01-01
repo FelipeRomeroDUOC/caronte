@@ -561,3 +561,88 @@ def test_lifts_vnmls_and_vabs_f32() -> None:
     res = verify_candidate(snap, lifted.c_code, check_flags=True)
     assert res.passed is True, res.format_feedback()
 
+
+def test_lifts_ldrex_strex_and_clrex_against_unicorn() -> None:
+    import struct
+
+    # Secuencia:
+    # 1) ldrex r0, [r1] -> lee 0x11223344 y reserva r1
+    # 2) strex r2, r3, [r1] -> éxito (r2=0, escribe 0xAABBCCDD y limpia reserva)
+    # 3) strex r4, r5, [r1] -> fallo sin reserva (r4=1, no sobrescribe)
+    # 4) ldrex r6, [r1] ; clrex ; strex r7, r5, [r1] -> fallo por clrex (r7=1)
+    code = struct.pack(
+        "<IIIIIII",
+        0xE1910F9F,  # ldrex r0, [r1]
+        0xE1812F93,  # strex r2, r3, [r1]
+        0xE1814F95,  # strex r4, r5, [r1]
+        0xE1916F9F,  # ldrex r6, [r1]
+        0xF57FF01F,  # clrex
+        0xE1817F95,  # strex r7, r5, [r1]
+        0xE12FFF1E,  # bx lr
+    )
+    lifted = lift_function(code, 0x00100000, 0x00100000, len(code))
+    assert lifted.fully_lifted is True, lifted.unsupported
+
+    mem = bytearray(code.ljust(0x1000, b"\x00"))
+    struct.pack_into("<I", mem, 0x100, 0x11223344)
+    snap = Snapshot(
+        mode="arm",
+        start_address=0x00100000,
+        initial_cpu=CpuState(
+            regs=(0, 0x00100100, 99, 0xAABBCCDD, 99, 0xDEAD0000, 0, 99, 0, 0, 0, 0, 0, 0, 0, 0)
+        ),
+        mem_base=0x00100000,
+        initial_mem=bytes(mem),
+    )
+    res = verify_candidate(snap, lifted.c_code, check_flags=True)
+    assert res.passed is True, res.format_feedback()
+
+
+def test_svc_stays_unsupported_by_default_and_emits_hook_when_enabled() -> None:
+    import struct
+
+    code = struct.pack("<II", 0xEF000032, 0xE12FFF1E)  # svc #0x32 ; bx lr
+
+    strict = lift_function(code, 0x00100000, 0x00100000, len(code))
+    assert strict.fully_lifted is False
+    assert [u.mnemonic for u in strict.unsupported] == ["svc"]
+
+    with_hooks = lift_function(code, 0x00100000, 0x00100000, len(code), allow_svc_hooks=True)
+    assert with_hooks.fully_lifted is True, with_hooks.unsupported
+    assert "caronte_svc(cpu, mem, mem_base, mem_size, 0x32u);" in with_hooks.c_code
+
+
+def test_svc_hook_executes_real_c_handler(tmp_path) -> None:
+    import ctypes
+    import struct
+    import subprocess
+    from caronte.verifier import CARONTE_C_PREAMBLE, _CtypesCpu, _find_c_compiler
+
+    code = struct.pack("<II", 0xEF000001, 0xE12FFF1E)  # svc #0x01 ; bx lr
+    lifted = lift_function(code, 0x00100000, 0x00100000, len(code), allow_svc_hooks=True)
+    assert lifted.fully_lifted is True
+
+    fake_hle = """
+void caronte_svc(CaronteCpu *cpu, uint8_t *mem, uint32_t mem_base, uint32_t mem_size, uint32_t imm) {
+    (void)mem; (void)mem_base; (void)mem_size;
+    cpu->r[0] = imm + 0x100u;
+    cpu->r[1] = cpu->r[2] * 2u;
+}
+"""
+    src = tmp_path / "svc_test.c"
+    so = tmp_path / "svc_test.so"
+    src.write_text(CARONTE_C_PREAMBLE + "\n" + fake_hle + "\n" + lifted.c_code, encoding="utf-8")
+    compiler = _find_c_compiler()
+    proc = subprocess.run([compiler, "-shared", "-fPIC", "-O1", "-std=c11", "-o", str(so), str(src)], capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
+
+    lib = ctypes.CDLL(str(so))
+    lib.caronte_fn.argtypes = [ctypes.POINTER(_CtypesCpu), ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32]
+    cpu = _CtypesCpu()
+    cpu.r[2] = 21
+    mem = ctypes.create_string_buffer(0x100)
+    lib.caronte_fn(ctypes.byref(cpu), mem, 0x00100000, 0x100)
+    assert cpu.r[0] == 0x101
+    assert cpu.r[1] == 42
+
+

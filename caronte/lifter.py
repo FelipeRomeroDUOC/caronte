@@ -44,6 +44,7 @@ from capstone.arm import (
     ARM_INS_BIC,
     ARM_INS_BL,
     ARM_INS_BX,
+    ARM_INS_CLREX,
     ARM_INS_CMN,
     ARM_INS_CMP,
     ARM_INS_EOR,
@@ -57,6 +58,7 @@ from capstone.arm import (
     ARM_INS_LDR,
     ARM_INS_LDRB,
     ARM_INS_LDRD,
+    ARM_INS_LDREX,
     ARM_INS_LDRH,
     ARM_INS_LDRSB,
     ARM_INS_LDRSH,
@@ -86,8 +88,10 @@ from capstone.arm import (
     ARM_INS_STR,
     ARM_INS_STRB,
     ARM_INS_STRD,
+    ARM_INS_STREX,
     ARM_INS_STRH,
     ARM_INS_SUB,
+    ARM_INS_SVC,
     ARM_INS_SXTB,
     ARM_INS_SXTH,
     ARM_INS_TEQ,
@@ -744,6 +748,7 @@ def _translate_instruction(
     labels_needed: set[int],
     known_functions: set[int] | None = None,
     visited_addresses: set[int] | None = None,
+    allow_svc_hooks: bool = False,
 ) -> tuple[list[str] | None, UnsupportedInstruction | None]:
     ops = insn.operands
     addr = insn.address
@@ -755,6 +760,65 @@ def _translate_instruction(
         # En ARMv6, 0xE320F000 se decodifica como ARM_INS_HINT con mnemonic 'nop'.
         # Filtrar por mnemonic evita silenciar otros hints reales (como wfi/wfe).
         return ["/* nop */"], None
+
+    if insn.id == ARM_INS_SVC:
+        if len(ops) == 1 and ops[0].type == ARM_OP_IMM and allow_svc_hooks:
+            svc_id = ops[0].imm & 0xFFFFFF
+            # Delegar en un hook externo mantiene el código C desacoplado de Android
+            # y del runtime HLE que implementará cada servicio de 3DS.
+            return [f"caronte_svc(cpu, mem, mem_base, mem_size, 0x{svc_id:X}u);"], None
+        return None, _unsupported(insn, "llamada al sistema svc requiere runtime HLE (allow_svc_hooks=True)")
+
+    if insn.id == ARM_INS_CLREX:
+        return ["cpu->exclusive_valid = 0u;"], None
+
+    if insn.id == ARM_INS_LDREX:
+        if len(ops) == 2 and ops[0].type == ARM_OP_REG and ops[1].type == ARM_OP_MEM:
+            rt_idx = _REG_TO_INDEX.get(ops[0].reg)
+            base_idx = _REG_TO_INDEX.get(ops[1].mem.base)
+            if (
+                rt_idx is not None and rt_idx != 15
+                and base_idx is not None and base_idx != 15
+                and not ops[1].mem.index and ops[1].mem.disp == 0
+            ):
+                return [
+                    f"uint32_t _addr = cpu->r[{base_idx}];",
+                    f"cpu->r[{rt_idx}] = caronte_read_u32(mem, mem_base, _addr);",
+                    "cpu->exclusive_addr = _addr;",
+                    "cpu->exclusive_valid = 1u;",
+                ], None
+        return None, _unsupported(insn, "forma de ldrex no soportada")
+
+    if insn.id == ARM_INS_STREX:
+        if (
+            len(ops) == 3
+            and ops[0].type == ARM_OP_REG
+            and ops[1].type == ARM_OP_REG
+            and ops[2].type == ARM_OP_MEM
+        ):
+            rd_idx = _REG_TO_INDEX.get(ops[0].reg)
+            rt_idx = _REG_TO_INDEX.get(ops[1].reg)
+            base_idx = _REG_TO_INDEX.get(ops[2].mem.base)
+            if (
+                rd_idx is not None and rd_idx != 15
+                and rt_idx is not None and rt_idx != 15
+                and base_idx is not None and base_idx != 15
+                and not ops[2].mem.index and ops[2].mem.disp == 0
+            ):
+                # Modelo monohilo exacto frente a Unicorn; en Android multihilo este
+                # paso deberá sustituirse por intercambio atómico sobre RAM compartida.
+                return [
+                    f"uint32_t _addr = cpu->r[{base_idx}];",
+                    f"uint32_t _val = cpu->r[{rt_idx}];",
+                    "if (cpu->exclusive_valid && cpu->exclusive_addr == _addr) {",
+                    "    caronte_write_u32(mem, mem_base, _addr, _val);",
+                    f"    cpu->r[{rd_idx}] = 0u;",
+                    "} else {",
+                    f"    cpu->r[{rd_idx}] = 1u;",
+                    "}",
+                    "cpu->exclusive_valid = 0u;",
+                ], None
+        return None, _unsupported(insn, "forma de strex no soportada")
 
     if insn.id == ARM_INS_MRC:
         # En 3DS, el único mrc usado habitualmente en código de juego es la lectura del puntero TLS
@@ -1351,6 +1415,7 @@ def lift_function(
     func_name: str = "caronte_fn",
     known_functions: set[int] | None = None,
     include_helpers: bool = True,
+    allow_svc_hooks: bool = False,
 ) -> LiftResult:
     """Traduce una función ARMv6 a C compatible con verifier.py.
 
@@ -1416,6 +1481,7 @@ def lift_function(
                 labels_needed,
                 known_functions=known_functions,
                 visited_addresses=visited_addresses,
+                allow_svc_hooks=allow_svc_hooks,
             )
         if error is not None:
             unsupported.append(error)

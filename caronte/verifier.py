@@ -111,9 +111,12 @@ typedef struct {
     uint32_t cpsr;
     uint32_t fpscr;
     uint32_t tls;
+    uint32_t exclusive_addr;
+    uint32_t exclusive_valid;
 } CaronteCpu;
 
 void caronte_fn(CaronteCpu *cpu, uint8_t *mem, uint32_t mem_base, uint32_t mem_size);
+void caronte_svc(CaronteCpu *cpu, uint8_t *mem, uint32_t mem_base, uint32_t mem_size, uint32_t imm);
 """
 
 
@@ -128,6 +131,8 @@ class _CtypesCpu(ctypes.Structure):
         ("cpsr", ctypes.c_uint32),
         ("fpscr", ctypes.c_uint32),
         ("tls", ctypes.c_uint32),
+        ("exclusive_addr", ctypes.c_uint32),
+        ("exclusive_valid", ctypes.c_uint32),
     ]
 
 
@@ -138,6 +143,8 @@ class CpuState:
     s: tuple[int, ...] = _ZERO_VFP_REGS
     fpscr: int = 0
     tls: int = 0
+    exclusive_addr: int = 0
+    exclusive_valid: int = 0
 
     def __post_init__(self) -> None:
         if len(self.regs) != 16:
@@ -348,6 +355,8 @@ def _run_compiled_candidate(lib_path: Path, snapshot: Snapshot) -> tuple[CpuStat
     cpu.cpsr = snapshot.initial_cpu.cpsr
     cpu.fpscr = snapshot.initial_cpu.fpscr
     cpu.tls = snapshot.initial_cpu.tls
+    cpu.exclusive_addr = snapshot.initial_cpu.exclusive_addr
+    cpu.exclusive_valid = snapshot.initial_cpu.exclusive_valid
 
     mem_buffer = ctypes.create_string_buffer(snapshot.initial_mem, snapshot.mem_size)
     fn(ctypes.byref(cpu), mem_buffer, snapshot.mem_base, snapshot.mem_size)
