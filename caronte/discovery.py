@@ -25,6 +25,7 @@ from caronte.extractor import MemoryLayout
 PAGE_SIZE_BYTES = 0x1000
 POINTER_SIZE_BYTES = 4
 MAX_FIRST_INSN_BYTES = 4
+THUMB_PLAUSIBILITY_BYTES = 16
 
 
 class DiscoveryError(Exception):
@@ -78,6 +79,26 @@ def _starts_with_plausible_instruction(
         return cache[key]
 
     offset = target - text_start
+    if mode == "thumb":
+        end_offset = min(offset + THUMB_PLAUSIBILITY_BYTES, text_end - text_start)
+        chunk = code[offset:end_offset]
+        insns = list(disassemblers[mode].disasm(chunk, target))
+        if not insns or not any(byte != 0 for byte in insns[0].bytes):
+            cache[key] = False
+            return False
+        for insn in insns:
+            # En ARMv6K (Nintendo 3DS) no existe Thumb-2: las únicas instrucciones
+            # Thumb de 4 bytes válidas son bl y blx.
+            if insn.size == 4 and insn.mnemonic not in ("bl", "blx"):
+                cache[key] = False
+                return False
+            if insn.mnemonic == "bx" or insn.mnemonic == "b":
+                break
+            if insn.mnemonic == "pop" and "pc" in insn.op_str:
+                break
+        cache[key] = True
+        return True
+
     end_offset = min(offset + MAX_FIRST_INSN_BYTES, text_end - text_start)
     chunk = code[offset:end_offset]
 

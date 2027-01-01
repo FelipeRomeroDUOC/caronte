@@ -120,3 +120,20 @@ def test_handles_empty_sections_and_rejects_invalid_inputs() -> None:
     )
     with pytest.raises(DiscoveryError, match="excede"):
         discover_entry_points(code, out_of_bounds_layout)
+
+
+def test_rejects_thumb_candidate_with_thumb2_32bit_instruction() -> None:
+    # 0x100000: push {r4, lr} ; bx lr (Thumb ARMv6K válido)
+    # 0x100008: movs r0, #1 ; add.w r0, r0, r1 (Thumb-2 de 32 bits imposible en 3DS)
+    text = bytes.fromhex(
+        "10 B5  70 47  00 00 00 00  "
+        "01 20  00 EB 01 00  70 47"
+    )
+    rodata = struct.pack("<II", 0x00100000 | 1, 0x00100008 | 1)
+    code, layout = _build_code_image(text, rodata)
+
+    result = discover_entry_points(code, layout, min_run_length=1)
+
+    assert result.entry_points == [(0x00100000, "thumb")]
+    assert result.rejected_candidates == 1
+
