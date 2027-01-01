@@ -41,6 +41,7 @@ from capstone.arm import (
     ARM_INS_ASR,
     ARM_INS_B,
     ARM_INS_BIC,
+    ARM_INS_BL,
     ARM_INS_BX,
     ARM_INS_CMN,
     ARM_INS_CMP,
@@ -651,6 +652,8 @@ def _translate_instruction(
     func_start: int,
     func_end: int,
     labels_needed: set[int],
+    known_functions: set[int] | None = None,
+    visited_addresses: set[int] | None = None,
 ) -> tuple[list[str] | None, UnsupportedInstruction | None]:
     ops = insn.operands
     addr = insn.address
@@ -825,11 +828,31 @@ def _translate_instruction(
     if insn.id == ARM_INS_B:
         if len(ops) == 1 and ops[0].type == ARM_OP_IMM:
             target = ops[0].imm & 0xFFFFFFFF
-            if func_start <= target < func_end:
+            if known_functions is not None and target in known_functions and target != func_start:
+                # Tail call: conserva el lr actual y delega en la otra función conocida.
+                return [
+                    f"fn_{target:08X}(cpu, mem, mem_base, mem_size);",
+                    "return;",
+                ], None
+            if func_start <= target < func_end and (
+                visited_addresses is None or target in visited_addresses
+            ):
                 labels_needed.add(target)
                 return [f"goto L_{target:08X};"], None
             return None, _unsupported(insn, f"salto fuera de la función hacia 0x{target:08X}")
         return None, _unsupported(insn, "salto b no soportado")
+
+    if insn.id == ARM_INS_BL:
+        if len(ops) == 1 and ops[0].type == ARM_OP_IMM:
+            target = ops[0].imm & 0xFFFFFFFF
+            if known_functions is not None and target in known_functions:
+                # En ARMv6, bl guarda la dirección de retorno (addr + 4) en lr (r14).
+                return [
+                    f"cpu->r[14] = 0x{(addr + 4) & 0xFFFFFFFF:08X}u;",
+                    f"fn_{target:08X}(cpu, mem, mem_base, mem_size);",
+                ], None
+            return None, _unsupported(insn, f"llamada bl a destino desconocido 0x{target:08X}")
+        return None, _unsupported(insn, "llamada bl no soportada")
 
     if insn.id == ARM_INS_PUSH:
         reg_indices = [_REG_TO_INDEX.get(op.reg) for op in ops if op.type == ARM_OP_REG]
@@ -994,12 +1017,13 @@ def _collect_reachable_function_instructions(
     base_address: int,
     start_address: int,
     end_address: int,
+    known_functions: set[int] | None = None,
 ) -> list:
     """Recorre solo las instrucciones alcanzables dentro del rango de la función.
 
-    Decisión de diseño: detener el recorrido en retornos incondicionales evita
-    intentar traducir literal pools pegados justo después de 'bx lr'. Efecto
-    práctico: no genera falsos 'unsupported' sobre constantes incrustadas.
+    Decisión de diseño: detener el recorrido en retornos incondicionales y no
+    cruzar hacia otra función conocida (tail call) evita mezclar literal pools
+    ni fusionar funciones vecinas en el modo multi-función.
     """
     disassembler = create_disassembler("arm", skipdata=False)
     visited: dict[int, object] = {}
@@ -1017,7 +1041,12 @@ def _collect_reachable_function_instructions(
             stop = False
             if insn.id == ARM_INS_B and insn.operands and insn.operands[0].type == ARM_OP_IMM:
                 target = insn.operands[0].imm & 0xFFFFFFFF
-                if start_address <= target < end_address and target not in queued:
+                is_tail_call = (
+                    known_functions is not None
+                    and target in known_functions
+                    and target != start_address
+                )
+                if not is_tail_call and start_address <= target < end_address and target not in queued:
                     queued.add(target)
                     queue.append(target)
                 if unconditional:
@@ -1034,39 +1063,66 @@ def _collect_reachable_function_instructions(
     return [visited[addr] for addr in sorted(visited)]
 
 
+# Alias público para que recompiler.py incluya los helpers una sola vez por archivo C.
+C_RUNTIME_HELPERS = _C_RUNTIME_HELPERS
+
+
 def lift_function(
     code: bytes,
     base_address: int,
     start_address: int,
-    size: int,
+    size: int | None,
     mode: CpuMode = "arm",
+    *,
+    func_name: str = "caronte_fn",
+    known_functions: set[int] | None = None,
+    include_helpers: bool = True,
 ) -> LiftResult:
-    """Traduce una función ARMv6 aislada a C compatible con verifier.py."""
+    """Traduce una función ARMv6 a C compatible con verifier.py.
+
+    Si size es None, recorre hasta los retornos reales dentro de todo '.code'
+    (sin cortes artificiales de ventana). Efecto práctico: permite traducir
+    funciones completas de cualquier tamaño en modo multi-función.
+    """
     if mode != "arm":
         raise LifterError(
             f"El traductor determinista v1 solo soporta modo 'arm' (se recibió '{mode}')."
         )
-    if size <= 0:
-        raise LifterError(f"El tamaño de la función debe ser positivo (se recibió {size}).")
     if start_address < base_address:
         raise LifterError(
             f"La dirección inicial 0x{start_address:08X} es menor que la base 0x{base_address:08X}."
         )
-    if (start_address - base_address) + size > len(code):
+    if size is None:
+        effective_size = len(code) - (start_address - base_address)
+    else:
+        effective_size = size
+    if effective_size <= 0:
+        raise LifterError(f"El tamaño de la función debe ser positivo (se recibió {effective_size}).")
+    if (start_address - base_address) + effective_size > len(code):
         raise LifterError("El rango de la función excede los bytes disponibles de '.code'.")
 
-    end_address = start_address + size
+    end_address = start_address + effective_size
     try:
-        insns = _collect_reachable_function_instructions(code, base_address, start_address, end_address)
+        insns = _collect_reachable_function_instructions(
+            code, base_address, start_address, end_address, known_functions=known_functions
+        )
     except DisasmError as exc:
         raise LifterError(str(exc)) from exc
 
+    visited_addresses = {insn.address for insn in insns}
     labels_needed: set[int] = set()
     unsupported: list[UnsupportedInstruction] = []
     emitted: list[tuple[int, str, list[str]]] = []
 
     for insn in insns:
-        body_lines, error = _translate_instruction(insn, start_address, end_address, labels_needed)
+        body_lines, error = _translate_instruction(
+            insn,
+            start_address,
+            end_address,
+            labels_needed,
+            known_functions=known_functions,
+            visited_addresses=visited_addresses,
+        )
         if error is not None:
             unsupported.append(error)
             emitted.append((insn.address, f"{insn.mnemonic} {insn.op_str}", [f"/* UNSUPPORTED: {error.reason} */"]))
@@ -1085,11 +1141,13 @@ def lift_function(
             wrapped = [f"if ({cond}) {{", *[f"    {line}" for line in body_lines], "}"]
         emitted.append((insn.address, f"{insn.mnemonic} {insn.op_str}", wrapped))
 
-    c_lines = [
-        _C_RUNTIME_HELPERS,
-        "void caronte_fn(CaronteCpu *cpu, uint8_t *mem, uint32_t mem_base, uint32_t mem_size) {",
+    c_lines: list[str] = []
+    if include_helpers:
+        c_lines.append(_C_RUNTIME_HELPERS)
+    c_lines.extend([
+        f"void {func_name}(CaronteCpu *cpu, uint8_t *mem, uint32_t mem_base, uint32_t mem_size) {{",
         "    (void)mem_size;",
-    ]
+    ])
     for addr, asm_text, block_lines in emitted:
         if addr in labels_needed:
             c_lines.append(f"L_{addr:08X}:;")
