@@ -385,3 +385,71 @@ def test_lifts_vfp_compare_and_vmrs_branch() -> None:
         )
         res = verify_candidate(snap, lifted.c_code, check_flags=True)
         assert res.passed is True, f"fallo para ({left}, {right}):\n{res.format_feedback()}"
+
+
+def test_lifts_remaining_vfp_ops_and_unsigned_conversions() -> None:
+    #   s2 = 0x80000001 (uint32 grande)
+    #   s4 = 9.0f
+    #   s5 = 2.5f
+    #   s6 = -4.5f
+    #   s8 = 20.0f
+    code = bytes.fromhex(
+        "41 0A B8 EE  "  # vcvt.f32.u32 s0, s2
+        "C3 1A BC EE  "  # vcvt.u32.f32 s2, s6 (-4.5f -> satura a 0)
+        "C2 4A 03 EE  "  # vmls.f32     s8, s6, s4 (20.0 - (-4.5 * 9.0))
+        "C2 5A B1 EE  "  # vsqrt.f32    s10, s4 (3.0)
+        "42 6A B1 EE  "  # vneg.f32     s12, s4 (-9.0)
+        "1E FF 2F E1"    # bx           lr
+    )
+    lifted = lift_function(code, 0x00100000, 0x00100000, len(code))
+    assert lifted.fully_lifted is True, lifted.unsupported
+
+    s_init = [0] * 32
+    s_init[2] = 0x80000001
+    s_init[4] = _f32_bits(9.0)
+    s_init[5] = _f32_bits(2.5)
+    s_init[6] = _f32_bits(-4.5)
+    s_init[8] = _f32_bits(20.0)
+    snap = Snapshot(
+        mode="arm",
+        start_address=0x00100000,
+        initial_cpu=CpuState(regs=(0,) * 16, s=tuple(s_init)),
+        mem_base=0x00100000,
+        initial_mem=code.ljust(0x1000, b"\x00"),
+    )
+    res = verify_candidate(snap, lifted.c_code, check_flags=True)
+    assert res.passed is True, res.format_feedback()
+
+
+def test_lifts_three_operand_shift_and_adc_with_carry() -> None:
+    code = bytes.fromhex(
+        "11 02 A0 E1  "  # lsl  r0, r1, r2
+        "02 30 A1 E0  "  # adc  r3, r1, r2  (NO debe cambiar flags)
+        "02 40 B1 E0  "  # adcs r4, r1, r2  (SÍ actualiza NZCV)
+        "1E FF 2F E1"    # bx   lr
+    )
+    lifted = lift_function(code, 0x00100000, 0x00100000, len(code))
+    assert lifted.fully_lifted is True, lifted.unsupported
+
+    for initial_cpsr in (0x00000000, 0x20000000):  # C=0 y C=1
+        snap = _make_snapshot(code, regs={1: 0xFFFFFFFF, 2: 3}, cpsr=initial_cpsr)
+        res = verify_candidate(snap, lifted.c_code, check_flags=True)
+        assert res.passed is True, f"fallo con cpsr=0x{initial_cpsr:08X}:\n{res.format_feedback()}"
+
+
+def test_lifts_mrc_tls_register_read() -> None:
+    # 0x100000: mrc p15, #0, r4, c13, c0, #3
+    # 0x100004: bx  lr
+    code = bytes.fromhex("70 4F 1D EE  1E FF 2F E1")
+    lifted = lift_function(code, 0x00100000, 0x00100000, len(code))
+    assert lifted.fully_lifted is True, lifted.unsupported
+
+    snap = Snapshot(
+        mode="arm",
+        start_address=0x00100000,
+        initial_cpu=CpuState(regs=(0,) * 16, tls=0x1FF80000),
+        mem_base=0x00100000,
+        initial_mem=code.ljust(0x1000, b"\x00"),
+    )
+    res = verify_candidate(snap, lifted.c_code, check_flags=True)
+    assert res.passed is True, res.format_feedback()

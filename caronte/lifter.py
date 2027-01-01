@@ -36,6 +36,7 @@ from capstone.arm import (
     ARM_CC_PL,
     ARM_CC_VC,
     ARM_CC_VS,
+    ARM_INS_ADC,
     ARM_INS_ADD,
     ARM_INS_AND,
     ARM_INS_ASR,
@@ -63,6 +64,7 @@ from capstone.arm import (
     ARM_INS_LSR,
     ARM_INS_MLA,
     ARM_INS_MOV,
+    ARM_INS_MRC,
     ARM_INS_MUL,
     ARM_INS_MVN,
     ARM_INS_NOP,
@@ -98,17 +100,22 @@ from capstone.arm import (
     ARM_INS_VLDMIA,
     ARM_INS_VLDR,
     ARM_INS_VMLA,
+    ARM_INS_VMLS,
     ARM_INS_VMOV,
     ARM_INS_VMRS,
     ARM_INS_VMUL,
+    ARM_INS_VNEG,
     ARM_INS_VPOP,
     ARM_INS_VPUSH,
+    ARM_INS_VSQRT,
     ARM_INS_VSTMIA,
     ARM_INS_VSTR,
     ARM_INS_VSUB,
+    ARM_OP_CIMM,
     ARM_OP_FP,
     ARM_OP_IMM,
     ARM_OP_MEM,
+    ARM_OP_PIMM,
     ARM_OP_REG,
     ARM_REG_APSR_NZCV,
     ARM_REG_D0,
@@ -334,6 +341,23 @@ static inline uint32_t caronte_f32_to_s32(float val) {
     if (val <= -2147483648.0f) return 0x80000000u;
     return (uint32_t)(int32_t)val;
 }
+static inline uint32_t caronte_f32_to_u32(float val) {
+    // Reglas VFP de ARMv6: NaN o negativo satura a 0; desborde satura a UINT32_MAX.
+    if (val != val || val < 0.0f) return 0u;
+    if (val >= 4294967296.0f) return 0xFFFFFFFFu;
+    return (uint32_t)val;
+}
+static inline uint32_t caronte_adc_flags(CaronteCpu *cpu, uint32_t a, uint32_t b, uint32_t carry_in) {
+    uint64_t full = (uint64_t)a + (uint64_t)b + (uint64_t)(carry_in & 1u);
+    uint32_t res = (uint32_t)full;
+    uint32_t cpsr = cpu->cpsr & ~0xF0000000u;
+    if (res & 0x80000000u) cpsr |= 0x80000000u;
+    if (res == 0u) cpsr |= 0x40000000u;
+    if (full > 0xFFFFFFFFull) cpsr |= 0x20000000u;
+    if ((~(a ^ b) & (a ^ res)) & 0x80000000u) cpsr |= 0x10000000u;
+    cpu->cpsr = cpsr;
+    return res;
+}
 static inline void caronte_fcmp_flags(CaronteCpu *cpu, float a, float b) {
     uint32_t fpscr = cpu->fpscr & ~0xF0000000u;
     if (a != a || b != b) {
@@ -445,6 +469,9 @@ _VFP_INSN_IDS = frozenset(
         ARM_INS_VMUL,
         ARM_INS_VDIV,
         ARM_INS_VMLA,
+        ARM_INS_VMLS,
+        ARM_INS_VNEG,
+        ARM_INS_VSQRT,
         ARM_INS_VCMP,
         ARM_INS_VCMPE,
         ARM_INS_FMSTAT,
@@ -596,18 +623,29 @@ def _translate_vfp_instruction(insn) -> tuple[list[str] | None, UnsupportedInstr
                         f"float _f = caronte_bits_to_f32(cpu->s[{src_s}]);",
                         f"cpu->s[{dst_s}] = caronte_f32_to_s32(_f);",
                     ], None
+                if ".f32.u32" in insn.mnemonic:
+                    return [
+                        f"float _f = (float)cpu->s[{src_s}];",
+                        f"cpu->s[{dst_s}] = caronte_f32_to_bits(_f);",
+                    ], None
+                if ".u32.f32" in insn.mnemonic:
+                    return [
+                        f"float _f = caronte_bits_to_f32(cpu->s[{src_s}]);",
+                        f"cpu->s[{dst_s}] = caronte_f32_to_u32(_f);",
+                    ], None
         return None, _unsupported(insn, f"conversión '{insn.mnemonic}' aún no soportada")
 
-    if insn.id in (ARM_INS_VADD, ARM_INS_VSUB, ARM_INS_VMUL, ARM_INS_VDIV, ARM_INS_VMLA):
+    if insn.id in (ARM_INS_VADD, ARM_INS_VSUB, ARM_INS_VMUL, ARM_INS_VDIV, ARM_INS_VMLA, ARM_INS_VMLS):
         if ".f32" in insn.mnemonic and len(ops) == 3 and all(op.type == ARM_OP_REG for op in ops):
             sd, sn, sm = _s_reg_index(ops[0].reg), _s_reg_index(ops[1].reg), _s_reg_index(ops[2].reg)
             if sd is not None and sn is not None and sm is not None:
                 a = f"caronte_bits_to_f32(cpu->s[{sn}])"
                 b = f"caronte_bits_to_f32(cpu->s[{sm}])"
-                if insn.id == ARM_INS_VMLA:
+                if insn.id in (ARM_INS_VMLA, ARM_INS_VMLS):
                     acc = f"caronte_bits_to_f32(cpu->s[{sd}])"
-                    # En ARMv6 VFPv2, vmla.f32 suma el producto sin fusión FMA.
-                    expr = f"({acc} + ({a} * {b}))"
+                    op_sign = "+" if insn.id == ARM_INS_VMLA else "-"
+                    # En ARMv6 VFPv2, vmla/vmls.f32 acumulan el producto sin fusión FMA.
+                    expr = f"({acc} {op_sign} ({a} * {b}))"
                 else:
                     op_char = {
                         ARM_INS_VADD: "+",
@@ -617,6 +655,23 @@ def _translate_vfp_instruction(insn) -> tuple[list[str] | None, UnsupportedInstr
                     }[insn.id]
                     expr = f"({a} {op_char} {b})"
                 return [f"cpu->s[{sd}] = caronte_f32_to_bits({expr});"], None
+        return None, _unsupported(insn, f"operación '{insn.mnemonic}' aún no soportada")
+
+    if insn.id == ARM_INS_VSQRT:
+        if ".f32" in insn.mnemonic and len(ops) == 2 and all(op.type == ARM_OP_REG for op in ops):
+            sd, sm = _s_reg_index(ops[0].reg), _s_reg_index(ops[1].reg)
+            if sd is not None and sm is not None:
+                return [
+                    f"cpu->s[{sd}] = caronte_f32_to_bits(__builtin_sqrtf(caronte_bits_to_f32(cpu->s[{sm}])));",
+                ], None
+        return None, _unsupported(insn, f"operación '{insn.mnemonic}' aún no soportada")
+
+    if insn.id == ARM_INS_VNEG:
+        if ".f32" in insn.mnemonic and len(ops) == 2 and all(op.type == ARM_OP_REG for op in ops):
+            sd, sm = _s_reg_index(ops[0].reg), _s_reg_index(ops[1].reg)
+            if sd is not None and sm is not None:
+                # Invertir solo el bit de signo conserva exactamente el comportamiento IEEE-754 (incluido -0.0 y NaN).
+                return [f"cpu->s[{sd}] = cpu->s[{sm}] ^ 0x80000000u;"], None
         return None, _unsupported(insn, f"operación '{insn.mnemonic}' aún no soportada")
 
     if insn.id in (ARM_INS_VCMP, ARM_INS_VCMPE):
@@ -665,6 +720,23 @@ def _translate_instruction(
         # En ARMv6, 0xE320F000 se decodifica como ARM_INS_HINT con mnemonic 'nop'.
         # Filtrar por mnemonic evita silenciar otros hints reales (como wfi/wfe).
         return ["/* nop */"], None
+
+    if insn.id == ARM_INS_MRC:
+        # En 3DS, el único mrc usado habitualmente en código de juego es la lectura del puntero TLS
+        # (TPIDRURO). Restringirlo evita inventar el efecto de otros registros de coprocesador del sistema.
+        if (
+            len(ops) == 6
+            and ops[0].type == ARM_OP_PIMM and ops[0].imm == 15
+            and ops[1].type == ARM_OP_IMM and ops[1].imm == 0
+            and ops[2].type == ARM_OP_REG
+            and ops[3].type == ARM_OP_CIMM and ops[3].imm == 13
+            and ops[4].type == ARM_OP_CIMM and ops[4].imm == 0
+            and ops[5].type == ARM_OP_IMM and ops[5].imm == 3
+        ):
+            rd_idx = _REG_TO_INDEX.get(ops[2].reg)
+            if rd_idx is not None and rd_idx != 15:
+                return [f"cpu->r[{rd_idx}] = cpu->tls;"], None
+        return None, _unsupported(insn, f"instrucción mrc no soportada: {insn.op_str}")
 
     if insn.id in (ARM_INS_STM, ARM_INS_STMIB, ARM_INS_STMDA, ARM_INS_STMDB,
                    ARM_INS_LDM, ARM_INS_LDMIB, ARM_INS_LDMDA, ARM_INS_LDMDB):
@@ -936,6 +1008,31 @@ def _translate_instruction(
         return lines, None
 
     if insn.id in (ARM_INS_MOV, ARM_INS_MVN, ARM_INS_LSL, ARM_INS_LSR, ARM_INS_ASR, ARM_INS_ROR):
+        if (
+            len(ops) == 3
+            and insn.id in (ARM_INS_LSL, ARM_INS_LSR, ARM_INS_ASR, ARM_INS_ROR)
+            and all(op.type == ARM_OP_REG for op in ops)
+        ):
+            rd_idx = _REG_TO_INDEX.get(ops[0].reg)
+            lhs = _reg_expr(ops[1].reg, addr)
+            rhs = _reg_expr(ops[2].reg, addr)
+            if rd_idx is None or rd_idx == 15 or lhs is None or rhs is None:
+                return None, _unsupported(insn, "operando de shift de 3 registros no soportado")
+            shift_code = {
+                ARM_INS_LSL: 1,
+                ARM_INS_LSR: 2,
+                ARM_INS_ASR: 3,
+                ARM_INS_ROR: 4,
+            }[insn.id]
+            lines = [
+                "uint32_t _c = (cpu->cpsr >> 29) & 1u; (void)_c;",
+                # En ARMv6, un desplazamiento por registro usa únicamente el byte bajo (bits 7..0).
+                f"uint32_t _res = caronte_shift_val({lhs}, {shift_code}, ({rhs}) & 0xFFu, &_c);",
+                f"cpu->r[{rd_idx}] = _res;",
+            ]
+            if insn.update_flags:
+                lines.append("caronte_set_nzc(cpu, _res, _c);")
+            return lines, None
         if len(ops) != 2 or ops[0].type != ARM_OP_REG:
             return None, _unsupported(insn, "forma de mov/shift no soportada")
         rd_idx = _REG_TO_INDEX.get(ops[0].reg)
@@ -973,6 +1070,7 @@ def _translate_instruction(
 
     if insn.id in (
         ARM_INS_ADD,
+        ARM_INS_ADC,
         ARM_INS_SUB,
         ARM_INS_RSB,
         ARM_INS_AND,
@@ -988,9 +1086,21 @@ def _translate_instruction(
         if rd_idx is None or rd_idx == 15 or lhs is None or rhs is None:
             return None, _unsupported(insn, "operando aritmético/lógico no soportado")
         rhs_val, rhs_carry = rhs
-        lines = ["uint32_t _c = (cpu->cpsr >> 29) & 1u; (void)_c;"]
+        lines = [
+            "uint32_t _carry_in = (cpu->cpsr >> 29) & 1u; (void)_carry_in;",
+            "uint32_t _c = _carry_in; (void)_c;",
+        ]
         if insn.id == ARM_INS_ADD:
             expr = f"caronte_add_flags(cpu, {lhs}, {rhs_val})" if insn.update_flags else f"({lhs} + {rhs_val})"
+        elif insn.id == ARM_INS_ADC:
+            # En Capstone 5.0.7, update_flags vale True incluso para 'adc' sin 's'.
+            # Comprobar el mnemónico evita corromper las banderas NZCV en sumas normales con acarreo.
+            sets_flags = insn.mnemonic.startswith("adcs")
+            expr = (
+                f"caronte_adc_flags(cpu, {lhs}, {rhs_val}, _carry_in)"
+                if sets_flags
+                else f"({lhs} + {rhs_val} + _carry_in)"
+            )
         elif insn.id == ARM_INS_SUB:
             expr = f"caronte_sub_flags(cpu, {lhs}, {rhs_val})" if insn.update_flags else f"({lhs} - {rhs_val})"
         elif insn.id == ARM_INS_RSB:

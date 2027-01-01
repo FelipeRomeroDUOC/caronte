@@ -25,6 +25,7 @@ import tempfile
 from unicorn import UC_ARCH_ARM, UC_MODE_ARM, UC_MODE_THUMB, Uc, UcError
 from unicorn.arm_const import (
     UC_ARM_REG_C1_C0_2,
+    UC_ARM_REG_C13_C0_3,
     UC_ARM_REG_CPSR,
     UC_ARM_REG_FPEXC,
     UC_ARM_REG_FPSCR,
@@ -109,6 +110,7 @@ typedef struct {
     uint32_t s[32];
     uint32_t cpsr;
     uint32_t fpscr;
+    uint32_t tls;
 } CaronteCpu;
 
 void caronte_fn(CaronteCpu *cpu, uint8_t *mem, uint32_t mem_base, uint32_t mem_size);
@@ -125,6 +127,7 @@ class _CtypesCpu(ctypes.Structure):
         ("s", ctypes.c_uint32 * 32),
         ("cpsr", ctypes.c_uint32),
         ("fpscr", ctypes.c_uint32),
+        ("tls", ctypes.c_uint32),
     ]
 
 
@@ -134,6 +137,7 @@ class CpuState:
     cpsr: int = 0
     s: tuple[int, ...] = _ZERO_VFP_REGS
     fpscr: int = 0
+    tls: int = 0
 
     def __post_init__(self) -> None:
         if len(self.regs) != 16:
@@ -263,6 +267,7 @@ def run_unicorn_reference(snapshot: Snapshot) -> tuple[CpuState, bytes]:
         emulator.reg_write(uc_vfp_reg, snapshot.initial_cpu.s[index])
     emulator.reg_write(UC_ARM_REG_CPSR, snapshot.initial_cpu.cpsr)
     emulator.reg_write(UC_ARM_REG_FPSCR, snapshot.initial_cpu.fpscr)
+    emulator.reg_write(UC_ARM_REG_C13_C0_3, snapshot.initial_cpu.tls)
 
     start_pc = snapshot.start_address | 1 if snapshot.mode == "thumb" else snapshot.start_address
     try:
@@ -282,8 +287,12 @@ def run_unicorn_reference(snapshot: Snapshot) -> tuple[CpuState, bytes]:
     final_s = tuple(emulator.reg_read(uc_vfp_reg) & 0xFFFFFFFF for uc_vfp_reg in _UC_VFP_REGISTERS)
     final_cpsr = emulator.reg_read(UC_ARM_REG_CPSR) & 0xFFFFFFFF
     final_fpscr = emulator.reg_read(UC_ARM_REG_FPSCR) & 0xFFFFFFFF
+    final_tls = emulator.reg_read(UC_ARM_REG_C13_C0_3) & 0xFFFFFFFF
     final_mem = bytes(emulator.mem_read(snapshot.mem_base, snapshot.mem_size))
-    return CpuState(regs=final_regs, cpsr=final_cpsr, s=final_s, fpscr=final_fpscr), final_mem
+    return (
+        CpuState(regs=final_regs, cpsr=final_cpsr, s=final_s, fpscr=final_fpscr, tls=final_tls),
+        final_mem,
+    )
 
 
 def _find_c_compiler() -> str:
@@ -312,6 +321,7 @@ def _compile_candidate(c_code: str, temp_dir: Path) -> tuple[Path | None, str | 
             "-o",
             str(lib_path),
             str(source_path),
+            "-lm",
         ],
         capture_output=True,
         text=True,
@@ -337,6 +347,7 @@ def _run_compiled_candidate(lib_path: Path, snapshot: Snapshot) -> tuple[CpuStat
         cpu.s[index] = snapshot.initial_cpu.s[index]
     cpu.cpsr = snapshot.initial_cpu.cpsr
     cpu.fpscr = snapshot.initial_cpu.fpscr
+    cpu.tls = snapshot.initial_cpu.tls
 
     mem_buffer = ctypes.create_string_buffer(snapshot.initial_mem, snapshot.mem_size)
     fn(ctypes.byref(cpu), mem_buffer, snapshot.mem_base, snapshot.mem_size)
@@ -349,6 +360,7 @@ def _run_compiled_candidate(lib_path: Path, snapshot: Snapshot) -> tuple[CpuStat
             cpsr=int(cpu.cpsr) & 0xFFFFFFFF,
             s=final_s,
             fpscr=int(cpu.fpscr) & 0xFFFFFFFF,
+            tls=int(cpu.tls) & 0xFFFFFFFF,
         ),
         bytes(mem_buffer.raw),
     )
@@ -461,6 +473,7 @@ def save_snapshot(snapshot: Snapshot, base_path: str | Path) -> tuple[Path, Path
         "cpsr": snapshot.initial_cpu.cpsr,
         "s": list(snapshot.initial_cpu.s),
         "fpscr": snapshot.initial_cpu.fpscr,
+        "tls": snapshot.initial_cpu.tls,
     }
     json_path.write_text(json.dumps(metadata, indent=2), encoding="utf-8")
     return json_path, bin_path
@@ -483,5 +496,6 @@ def load_snapshot(json_path: str | Path) -> Snapshot:
             cpsr=metadata["cpsr"],
             s=tuple(metadata.get("s", _ZERO_VFP_REGS)),
             fpscr=metadata.get("fpscr", 0),
+            tls=metadata.get("tls", 0),
         ),
     )
