@@ -1,7 +1,12 @@
 #!/usr/bin/env bash
-# Compila un APK debug arm64-v8a real y firmado 100% offline usando las
-# herramientas oficiales del Android SDK/NDK (CMake, aapt2, javac, d8,
-# zipalign y apksigner), sin depender de descargas de Maven/Gradle.
+# Compila un APK arm64-v8a real y firmado 100% offline usando las herramientas
+# oficiales del Android SDK/NDK (CMake, aapt2, javac, d8, zipalign y apksigner),
+# sin depender de descargas de Maven/Gradle.
+#
+# Variables opcionales para releases/OTA con firma persistente:
+#   CARONTE_KEYSTORE, CARONTE_KEYSTORE_PASS, CARONTE_KEY_ALIAS, CARONTE_KEY_PASS
+#   CARONTE_VERSION_NAME (default: 0.1.0), CARONTE_VERSION_CODE (default: 1)
+#   CARONTE_APK_NAME (default: caronte-debug-arm64.apk)
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -15,11 +20,15 @@ NDK_DIR="${ANDROID_NDK_HOME:-${SDK_DIR}/ndk/27.3.13750724}"
 CMAKE_BIN="${SDK_DIR}/cmake/3.22.1/bin/cmake"
 NINJA_BIN="${SDK_DIR}/cmake/3.22.1/bin/ninja"
 
+VERSION_NAME="${CARONTE_VERSION_NAME:-0.1.0}"
+VERSION_CODE="${CARONTE_VERSION_CODE:-1}"
+APK_NAME="${CARONTE_APK_NAME:-caronte-debug-arm64.apk}"
+
 OUT_DIR="${1:-${ANDROID_DIR}/build/offline}"
 mkdir -p "${OUT_DIR}"
 OUT_DIR="$(cd "${OUT_DIR}" && pwd)"
 WORK_DIR="${OUT_DIR}/work"
-APK_OUT="${OUT_DIR}/caronte-debug-arm64.apk"
+APK_OUT="${OUT_DIR}/${APK_NAME}"
 
 rm -rf "${WORK_DIR}"
 mkdir -p "${WORK_DIR}/classes" "${WORK_DIR}/dex" "${WORK_DIR}/native" "${WORK_DIR}/apk_stage/lib/arm64-v8a"
@@ -60,29 +69,39 @@ sed 's|<manifest |<manifest package="dev.caronte" |' \
     --manifest "${WORK_DIR}/AndroidManifest.xml" \
     --min-sdk-version 26 \
     --target-sdk-version 28 \
-    --version-code 1 \
-    --version-name 0.1.0 \
+    --version-code "${VERSION_CODE}" \
+    --version-name "${VERSION_NAME}" \
     -o "${WORK_DIR}/unaligned.apk"
 
 cp "${WORK_DIR}/dex/classes.dex" "${WORK_DIR}/apk_stage/classes.dex"
 (cd "${WORK_DIR}/apk_stage" && zip -q -0 -r "${WORK_DIR}/unaligned.apk" classes.dex lib/arm64-v8a/libcaronte_android.so)
 
-# 4) Alinear páginas y firmar con clave debug efímera.
+# 4) Alinear páginas y firmar con keystore persistente (si se dio) o debug efímera.
 "${BUILD_TOOLS}/zipalign" -f -p 4 "${WORK_DIR}/unaligned.apk" "${APK_OUT}"
 
-KEYSTORE="${WORK_DIR}/debug.keystore"
-keytool -genkeypair -noprompt \
-    -keystore "${KEYSTORE}" \
-    -storepass android -keypass android \
-    -alias androiddebugkey \
-    -keyalg RSA -keysize 2048 -validity 365 \
-    -dname "CN=Caronte Debug,O=Caronte,C=CL" >/dev/null 2>&1
+if [[ -n "${CARONTE_KEYSTORE:-}" ]]; then
+    KEYSTORE="${CARONTE_KEYSTORE}"
+    KS_PASS="${CARONTE_KEYSTORE_PASS:?CARONTE_KEYSTORE_PASS requerido}"
+    KEY_ALIAS="${CARONTE_KEY_ALIAS:?CARONTE_KEY_ALIAS requerido}"
+    KEY_PASS="${CARONTE_KEY_PASS:-${KS_PASS}}"
+else
+    KEYSTORE="${WORK_DIR}/debug.keystore"
+    KS_PASS="android"
+    KEY_ALIAS="androiddebugkey"
+    KEY_PASS="android"
+    keytool -genkeypair -noprompt \
+        -keystore "${KEYSTORE}" \
+        -storepass "${KS_PASS}" -keypass "${KEY_PASS}" \
+        -alias "${KEY_ALIAS}" \
+        -keyalg RSA -keysize 2048 -validity 365 \
+        -dname "CN=Caronte Debug,O=Caronte,C=CL" >/dev/null 2>&1
+fi
 
 "${BUILD_TOOLS}/apksigner" sign \
     --ks "${KEYSTORE}" \
-    --ks-pass pass:android \
-    --key-pass pass:android \
-    --ks-key-alias androiddebugkey \
+    --ks-pass "pass:${KS_PASS}" \
+    --key-pass "pass:${KEY_PASS}" \
+    --ks-key-alias "${KEY_ALIAS}" \
     "${APK_OUT}"
 
 "${BUILD_TOOLS}/apksigner" verify "${APK_OUT}"

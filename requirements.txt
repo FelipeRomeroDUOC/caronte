@@ -1,0 +1,8 @@
+# Dependencias Python de Caronte (fuente única para entorno local y GitHub Actions).
+capstone>=5.0
+unicorn>=2.0
+mcp>=1.0
+pillow>=10.0
+numpy>=1.26
+scikit-image>=0.22
+pytest>=8.0
