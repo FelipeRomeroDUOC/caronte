@@ -57,7 +57,7 @@ static float pica_bits_to_f32(uint32_t bits) {
 /* Convierte el formato flotante de 24 bits de PICA200 (1 signo, 7 exp sesgo 63,
  * 16 mantisa) a IEEE-754 de 32 bits para pasarlo directo a uniformes GLSL.
  */
-static float pica_float24_to_f32(uint32_t raw24) {
+float caronte_pica_float24_to_f32(uint32_t raw24) {
     uint32_t f24 = raw24 & 0xFFFFFFu;
     uint32_t sign = (f24 >> 23) & 1u;
     uint32_t exp = (f24 >> 16) & 0x7Fu;
@@ -113,10 +113,10 @@ static void pica_push_float_uniform_word(CarontePica *pica, uint32_t word) {
             uint32_t raw_z = ((w0 & 0xFFu) << 16) | ((w1 >> 16) & 0xFFFFu);
             uint32_t raw_y = ((w1 & 0xFFFFu) << 8) | ((w2 >> 24) & 0xFFu);
             uint32_t raw_x = w2 & 0xFFFFFFu;
-            pica->vsh_float_uniforms[idx][3] = pica_float24_to_f32(raw_w);
-            pica->vsh_float_uniforms[idx][2] = pica_float24_to_f32(raw_z);
-            pica->vsh_float_uniforms[idx][1] = pica_float24_to_f32(raw_y);
-            pica->vsh_float_uniforms[idx][0] = pica_float24_to_f32(raw_x);
+            pica->vsh_float_uniforms[idx][3] = caronte_pica_float24_to_f32(raw_w);
+            pica->vsh_float_uniforms[idx][2] = caronte_pica_float24_to_f32(raw_z);
+            pica->vsh_float_uniforms[idx][1] = caronte_pica_float24_to_f32(raw_y);
+            pica->vsh_float_uniforms[idx][0] = caronte_pica_float24_to_f32(raw_x);
         }
     }
     pica->vsh_float_uniform_index = (idx + 1u) & 0x7Fu;
@@ -278,7 +278,7 @@ int caronte_pica_init(
     return 1;
 }
 
-uint32_t caronte_pica_process_command_list(
+static uint32_t pica_process_loop(
     CarontePica *pica,
     uint8_t *mem,
     uint32_t mem_base,
@@ -286,10 +286,6 @@ uint32_t caronte_pica_process_command_list(
     uint32_t cmd_addr,
     uint32_t cmd_size
 ) {
-    if (!pica || !mem) {
-        return CARONTE_RES_INVALID_ADDRESS;
-    }
-
     uint32_t cur_addr = cmd_addr;
     uint32_t cur_size = cmd_size & ~7u;
     uint32_t jump_count = 0u;
@@ -378,6 +374,33 @@ uint32_t caronte_pica_process_command_list(
             return CARONTE_RES_OK;
         }
     }
+}
+
+uint32_t caronte_pica_process_command_list(
+    CarontePica *pica,
+    uint8_t *mem,
+    uint32_t mem_base,
+    uint32_t mem_size,
+    uint32_t cmd_addr,
+    uint32_t cmd_size
+) {
+    if (!pica || !mem) {
+        return CARONTE_RES_INVALID_ADDRESS;
+    }
+
+    const uint8_t *prev_mem = pica->cur_mem;
+    uint32_t prev_base = pica->cur_mem_base;
+    uint32_t prev_size = pica->cur_mem_size;
+    pica->cur_mem = mem;
+    pica->cur_mem_base = mem_base;
+    pica->cur_mem_size = mem_size;
+
+    uint32_t res = pica_process_loop(pica, mem, mem_base, mem_size, cmd_addr, cmd_size);
+
+    pica->cur_mem = prev_mem;
+    pica->cur_mem_base = prev_base;
+    pica->cur_mem_size = prev_size;
+    return res;
 }
 
 uint32_t caronte_pica_on_gx_command(

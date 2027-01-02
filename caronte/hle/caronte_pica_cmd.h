@@ -109,6 +109,10 @@ struct CarontePica {
     uint32_t vsh_float_staging[4];
     uint32_t commands_processed;
     uint32_t draws_submitted;
+    /* Vista temporal de memoria válida solo durante process_command_list. */
+    const uint8_t *cur_mem;
+    uint32_t cur_mem_base;
+    uint32_t cur_mem_size;
 };
 
 int caronte_pica_init(
@@ -116,6 +120,8 @@ int caronte_pica_init(
     CaronteGsp *gsp,
     const CarontePicaCallbacks *callbacks
 );
+
+float caronte_pica_float24_to_f32(uint32_t raw24);
 
 uint32_t caronte_pica_process_command_list(
     CarontePica *pica,
