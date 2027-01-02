@@ -13,11 +13,14 @@
 #include <stdint.h>
 
 #include "caronte_pica_cmd.h"
+#include "caronte_pica_tex.h"
 
 #define CARONTE_GLES_DEFAULT_WIDTH 400u
 #define CARONTE_GLES_DEFAULT_HEIGHT 240u
 #define CARONTE_GLES_MAX_PROGRAMS 64u
 #define CARONTE_GLES_MAX_ATTR_BUFS 12u
+#define CARONTE_GLES_MAX_TEX_UNITS 3u
+#define CARONTE_GLES_TEV_STAGES 6u
 #define CARONTE_GLES_ERROR_MAX 512u
 
 typedef struct {
@@ -25,6 +28,15 @@ typedef struct {
     uint32_t entrypoint;
     GLuint program;
     GLint loc_c;
+    GLint loc_tex[CARONTE_GLES_MAX_TEX_UNITS];
+    GLint loc_tev_enabled;
+    GLint loc_tev_source;
+    GLint loc_tev_operand;
+    GLint loc_tev_combiner;
+    GLint loc_tev_color;
+    GLint loc_tev_scale;
+    GLint loc_tev_buf_color;
+    GLint loc_tev_update_buf;
     uint8_t used;
 } CaronteGlesProgram;
 
@@ -37,6 +49,10 @@ typedef struct {
     GLuint vao;
     GLuint vbos[CARONTE_GLES_MAX_ATTR_BUFS];
     GLuint ebo;
+    GLuint tex_units[CARONTE_GLES_MAX_TEX_UNITS];
+    GLuint fallback_tex;
+    uint8_t *tex_decode_buf;
+    uint32_t tex_decode_cap;
     CaronteGlesProgram programs[CARONTE_GLES_MAX_PROGRAMS];
     int32_t active_program;
     uint32_t draws_executed;
@@ -48,8 +64,9 @@ typedef struct {
 int caronte_gles_init(CaronteGles *gles, uint32_t width, uint32_t height);
 void caronte_gles_destroy(CaronteGles *gles);
 
-/* Compila y registra un programa GLSL ES 3.00 (frag_src == NULL usa el shader
- * por defecto que consume out_color). En caso de error escribe last_error.
+/* Compila y registra un programa GLSL ES 3.00 (frag_src == NULL genera el
+ * fragment shader TEV de 6 etapas ajustado a los outputs del vertex shader).
+ * En caso de error escribe last_error y devuelve 0.
  */
 int caronte_gles_register_program(
     CaronteGles *gles,

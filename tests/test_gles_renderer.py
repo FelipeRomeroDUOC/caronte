@@ -24,6 +24,7 @@ _PICA_C = _HLE_DIR / "caronte_pica_cmd.c"
 _GSP_C = _HLE_DIR / "caronte_gsp.c"
 _SRV_C = _HLE_DIR / "caronte_srv.c"
 _HLE_C = _HLE_DIR / "caronte_hle.c"
+_PICA_TEX_C = _GFX_DIR / "caronte_pica_tex.c"
 _GLES_C = _GFX_DIR / "caronte_gles.c"
 
 _EGL_HARNESS_C = r"""
@@ -269,7 +270,7 @@ def _build_gles_harness(tmp_path: Path) -> ctypes.CDLL:
         f"-I{_GFX_DIR}",
     ]
     objs = []
-    for src in (_HLE_C, _SRV_C, _GSP_C, _PICA_C, _GLES_C, harness_src):
+    for src in (_HLE_C, _SRV_C, _GSP_C, _PICA_C, _PICA_TEX_C, _GLES_C, harness_src):
         obj = tmp_path / f"{src.stem}.o"
         comp = subprocess.run(
             [compiler, "-c", *c_flags, "-o", str(obj), str(src)],
@@ -516,3 +517,273 @@ def test_gles_honest_shader_and_bounds_errors(tmp_path: Path) -> None:
         assert "fuera de rango" in lib.harness_last_error().decode("utf-8", errors="replace")
     finally:
         lib.harness_shutdown()
+
+
+def _encode_morton_8x8(pixels_rgba: list[tuple[int, int, int, int]], width: int, height: int, fmt: int) -> bytes:
+    """Codifica independientemente una imagen lineal RGBA8 al orden Morton 8x8 de PICA200."""
+    assert width % 8 == 0 and height % 8 == 0
+    bpp = {0: 4, 3: 2, 4: 2}[fmt]
+    out = bytearray(width * height * bpp)
+    tiles_per_row = width // 8
+    for y in range(height):
+        for x in range(width):
+            lx, ly = x & 7, y & 7
+            morton = (
+                (lx & 1)
+                | ((ly & 1) << 1)
+                | ((lx & 2) << 1)
+                | ((ly & 2) << 2)
+                | ((lx & 4) << 2)
+                | ((ly & 4) << 3)
+            )
+            tile_idx = (y // 8) * tiles_per_row + (x // 8)
+            off = (tile_idx * 64 + morton) * bpp
+            r, g, b, a = pixels_rgba[y * width + x]
+            if fmt == 0:  # RGBA8 -> ABGR en RAM PICA200
+                out[off : off + 4] = bytes([a, b, g, r])
+            elif fmt == 3:  # RGB565
+                raw = ((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3)
+                struct.pack_into("<H", out, off, raw)
+            elif fmt == 4:  # RGBA4
+                raw = ((r >> 4) << 12) | ((g >> 4) << 8) | ((b >> 4) << 4) | (a >> 4)
+                struct.pack_into("<H", out, off, raw)
+    return bytes(out)
+
+
+def _tev_passthrough_stages(start_stage: int) -> bytes:
+    """Configura etapas TEV sobrantes como passthrough hardware (Previous + Replace)."""
+    bases = [0x0C0, 0x0C8, 0x0D0, 0x0D8, 0x0F0, 0x0F8]
+    chunks: list[bytes] = []
+    for base in bases[start_stage:]:
+        chunks.append(_pica_packet(base, [0x000F000F, 0, 0, 0, 0], consecutive=True))
+    return b"".join(chunks)
+
+
+def test_pica_tex_morton_8x8_decoding_and_bounds(tmp_path: Path) -> None:
+    lib = _build_gles_harness(tmp_path)
+    lib.caronte_pica_tex_decode_rgba8.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+    ]
+    lib.caronte_pica_tex_decode_rgba8.restype = ctypes.c_int
+
+    width, height = 16, 8
+    # Imagen con dos bloques 8x8 y valores distintos en cada (x, y).
+    pixels = [
+        ((x * 17) & 0xF0, (y * 31) & 0xF0, ((x + y) * 11) & 0xF0, 0xF0 if (x + y) % 2 == 0 else 0x50)
+        for y in range(height)
+        for x in range(width)
+    ]
+
+    for fmt in (0, 3, 4):
+        src = _encode_morton_8x8(pixels, width, height, fmt)
+        dst = ctypes.create_string_buffer(width * height * 4)
+        ok = lib.caronte_pica_tex_decode_rgba8(src, len(src), fmt, width, height, dst, len(dst))
+        assert ok == 1
+        out = dst.raw
+        for y in range(height):
+            for x in range(width):
+                r, g, b, a = pixels[y * width + x]
+                got = _pixel_at(out, width, x, y)
+                if fmt == 0:
+                    assert got == (r, g, b, a)
+                elif fmt == 3:
+                    exp_r = ((r >> 3) << 3) | (r >> 5)
+                    exp_g = ((g >> 2) << 2) | (g >> 6)
+                    exp_b = ((b >> 3) << 3) | (b >> 5)
+                    assert got == (exp_r, exp_g, exp_b, 255)
+                elif fmt == 4:
+                    exp_r = ((r >> 4) << 4) | (r >> 4)
+                    exp_g = ((g >> 4) << 4) | (g >> 4)
+                    exp_b = ((b >> 4) << 4) | (b >> 4)
+                    exp_a = ((a >> 4) << 4) | (a >> 4)
+                    assert got == (exp_r, exp_g, exp_b, exp_a)
+
+    # Límites: buffer truncado o dimensiones no múltiplos de 8 -> devuelve 0 honestamente.
+    dst = ctypes.create_string_buffer(width * height * 4)
+    assert lib.caronte_pica_tex_decode_rgba8(b"\x00" * 16, 16, 0, width, height, dst, len(dst)) == 0
+    assert lib.caronte_pica_tex_decode_rgba8(b"\x00" * 256, 256, 0, 10, 8, dst, len(dst)) == 0
+
+
+def test_gles_textured_quad_morton_rgba8_and_tev_replace(tmp_path: Path) -> None:
+    lib = _build_gles_harness(tmp_path)
+    width, height = 64, 64
+    assert lib.harness_init(width, height) == 1
+    try:
+        # Vertex shader sin out_color (solo out_texcoord0) para validar emparejamiento estricto.
+        vs_src = (
+            b"#version 300 es\n"
+            b"precision highp float;\n"
+            b"in vec4 v0;\n"
+            b"in vec4 v1;\n"
+            b"out vec4 out_texcoord0;\n"
+            b"void main() {\n"
+            b"    gl_Position = v0;\n"
+            b"    out_texcoord0 = v1;\n"
+            b"}\n"
+        )
+        assert lib.harness_register_program(0, 0, vs_src, None) == 1
+        lib.harness_clear(0.0, 0.0, 0.0, 1.0)
+
+        base = 0x14000000
+        vbo_off = 0x000
+        tex_off = 0x200
+        cmd_off = 0x500
+        mem = ctypes.create_string_buffer(0x1000)
+
+        # Quad a pantalla completa (6 vértices, pos vec4 + uv vec4 = 32 bytes stride).
+        verts = struct.pack(
+            "<48f",
+            -1.0, -1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0,
+             1.0, -1.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0,
+             1.0,  1.0, 0.0, 1.0, 1.0, 1.0, 0.0, 0.0,
+            -1.0, -1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0,
+             1.0,  1.0, 0.0, 1.0, 1.0, 1.0, 0.0, 0.0,
+            -1.0,  1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0,
+        )
+        # Textura 8x8: mitad izquierda roja (255,0,0,255), mitad derecha azul (0,0,255,255).
+        tex_pixels = [
+            (255, 0, 0, 255) if x < 4 else (0, 0, 255, 255)
+            for _y in range(8)
+            for x in range(8)
+        ]
+        tex_morton = _encode_morton_8x8(tex_pixels, 8, 8, fmt=0)
+        mem[vbo_off : vbo_off + len(verts)] = verts
+        mem[tex_off : tex_off + len(tex_morton)] = tex_morton
+
+        cmds = b"".join(
+            [
+                _pica_packet(0x080, [1]),  # Habilitar tex0
+                _pica_packet(0x082, [(8 << 16) | 8]),
+                _pica_packet(0x083, [0]),  # NEAREST + CLAMP_TO_EDGE
+                _pica_packet(0x085, [(base + tex_off) >> 3]),
+                _pica_packet(0x08E, [0]),  # RGBA8
+                # Etapa TEV 0: Replace con Texture0 (src=3 en RGB y Alpha).
+                _pica_packet(0x0C0, [(3 << 16) | 3, 0, 0, 0, 0], consecutive=True),
+                _tev_passthrough_stages(1),
+                _pica_packet(0x200, [(base + vbo_off) >> 3]),
+                _pica_packet(0x201, [0x000000FF]),
+                _pica_packet(0x202, [0x10000000]),
+                _pica_packet(0x203, [0, 0x00000010, (2 << 28) | (32 << 16)], consecutive=True),
+                _pica_packet(0x228, [6]),
+                _pica_packet(0x22A, [0]),
+                _pica_packet(0x22E, [1]),
+                _pica_packet(0x010, [1]),
+            ]
+        )
+        mem[cmd_off : cmd_off + len(cmds)] = cmds
+
+        assert lib.harness_process_cmds(mem, base, len(mem), base + cmd_off, len(cmds)) == 0
+        assert lib.harness_draws_executed() == 1
+        assert lib.harness_dropped_draws() == 0
+
+        pixels = ctypes.create_string_buffer(width * height * 4)
+        assert lib.harness_read_pixels(pixels, len(pixels)) == 1
+        rgba = pixels.raw
+
+        assert _pixel_at(rgba, width, width // 4, height // 2) == (255, 0, 0, 255)
+        assert _pixel_at(rgba, width, (3 * width) // 4, height // 2) == (0, 0, 255, 255)
+    finally:
+        lib.harness_shutdown()
+
+
+def test_gles_multistage_tev_modulate_and_add_constant(tmp_path: Path) -> None:
+    lib = _build_gles_harness(tmp_path)
+    width, height = 64, 64
+    assert lib.harness_init(width, height) == 1
+    try:
+        vs_src = (
+            b"#version 300 es\n"
+            b"precision highp float;\n"
+            b"in vec4 v0;\n"
+            b"in vec4 v1;\n"
+            b"in vec4 v2;\n"
+            b"out vec4 out_color;\n"
+            b"out vec4 out_texcoord0;\n"
+            b"void main() {\n"
+            b"    gl_Position = v0;\n"
+            b"    out_texcoord0 = v1;\n"
+            b"    out_color = v2;\n"
+            b"}\n"
+        )
+        assert lib.harness_register_program(0, 0, vs_src, None) == 1
+        lib.harness_clear(0.0, 0.0, 0.0, 1.0)
+
+        base = 0x14000000
+        vbo_off = 0x000
+        tex_off = 0x300
+        cmd_off = 0x600
+        mem = ctypes.create_string_buffer(0x1000)
+
+        # 6 vértices: pos (vec4) + uv (vec4) + primary_color (0.5, 1.0, 0.0, 1.0) -> stride 48 bytes.
+        quad_pts = [
+            (-1.0, -1.0, 0.0, 0.0),
+            ( 1.0, -1.0, 1.0, 0.0),
+            ( 1.0,  1.0, 1.0, 1.0),
+            (-1.0, -1.0, 0.0, 0.0),
+            ( 1.0,  1.0, 1.0, 1.0),
+            (-1.0,  1.0, 0.0, 1.0),
+        ]
+        v_floats: list[float] = []
+        for x, y, u, v in quad_pts:
+            v_floats.extend([x, y, 0.0, 1.0, u, v, 0.0, 0.0, 0.5, 1.0, 0.0, 1.0])
+        verts = struct.pack(f"<{len(v_floats)}f", *v_floats)
+
+        tex_pixels = [
+            (255, 0, 0, 255) if x < 4 else (0, 0, 255, 255)
+            for _y in range(8)
+            for x in range(8)
+        ]
+        tex_morton = _encode_morton_8x8(tex_pixels, 8, 8, fmt=0)
+        mem[vbo_off : vbo_off + len(verts)] = verts
+        mem[tex_off : tex_off + len(tex_morton)] = tex_morton
+
+        # Etapa 0: Modulate (1) de Texture0 (3) * PrimaryColor (0) -> izq (0.5,0,0), der (0,0,0).
+        tev0_src = (0 << 20) | (3 << 16) | (0 << 4) | 3
+        tev0_cmb = (1 << 16) | 1
+        # Etapa 1: Add (2) de Previous (15) + Constant (14) con constante RGBA(0, 64, 128, 255).
+        tev1_src = (14 << 20) | (15 << 16) | (14 << 4) | 15
+        tev1_cmb = (0 << 16) | 2  # RGB=Add, Alpha=Replace(Previous=1.0)
+        tev1_col = (255 << 24) | (128 << 16) | (64 << 8) | 0
+
+        cmds = b"".join(
+            [
+                _pica_packet(0x080, [1]),
+                _pica_packet(0x082, [(8 << 16) | 8]),
+                _pica_packet(0x083, [0]),
+                _pica_packet(0x085, [(base + tex_off) >> 3]),
+                _pica_packet(0x08E, [0]),
+                _pica_packet(0x0C0, [tev0_src, 0, tev0_cmb, 0, 0], consecutive=True),
+                _pica_packet(0x0C8, [tev1_src, 0, tev1_cmb, tev1_col, 0], consecutive=True),
+                _tev_passthrough_stages(2),
+                _pica_packet(0x200, [(base + vbo_off) >> 3]),
+                _pica_packet(0x201, [0x00000FFF]),  # v0, v1, v2 = float4
+                _pica_packet(0x202, [0x20000000]),
+                _pica_packet(0x203, [0, 0x00000210, (3 << 28) | (48 << 16)], consecutive=True),
+                _pica_packet(0x228, [6]),
+                _pica_packet(0x22A, [0]),
+                _pica_packet(0x22E, [1]),
+                _pica_packet(0x010, [1]),
+            ]
+        )
+        mem[cmd_off : cmd_off + len(cmds)] = cmds
+
+        assert lib.harness_process_cmds(mem, base, len(mem), base + cmd_off, len(cmds)) == 0
+        assert lib.harness_draws_executed() == 1
+
+        pixels = ctypes.create_string_buffer(width * height * 4)
+        assert lib.harness_read_pixels(pixels, len(pixels)) == 1
+        rgba = pixels.raw
+
+        left = _pixel_at(rgba, width, width // 4, height // 2)
+        right = _pixel_at(rgba, width, (3 * width) // 4, height // 2)
+        assert abs(left[0] - 128) <= 2 and abs(left[1] - 64) <= 2 and abs(left[2] - 128) <= 2 and left[3] == 255
+        assert right[0] == 0 and abs(right[1] - 64) <= 2 and abs(right[2] - 128) <= 2 and right[3] == 255
+    finally:
+        lib.harness_shutdown()
+

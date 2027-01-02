@@ -2,16 +2,146 @@
 
 #include <stddef.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
-static const char *kDefaultFragmentShader =
-    "#version 300 es\n"
-    "precision highp float;\n"
-    "precision highp int;\n"
-    "in vec4 out_color;\n"
+static const uint32_t kTevStageBases[CARONTE_GLES_TEV_STAGES] = {
+    CARONTE_PICA_REG_TEXENV0_SOURCE,
+    CARONTE_PICA_REG_TEXENV1_SOURCE,
+    CARONTE_PICA_REG_TEXENV2_SOURCE,
+    CARONTE_PICA_REG_TEXENV3_SOURCE,
+    CARONTE_PICA_REG_TEXENV4_SOURCE,
+    CARONTE_PICA_REG_TEXENV5_SOURCE
+};
+
+/* Cuerpo del ubershader TEV de 6 etapas en GLSL ES 3.00.
+ *
+ * Decisión de proyecto: dirigir las 6 etapas TEV por uniformes evita compilar
+ * shaders nuevos en mitad de un frame (cero shader stutter en Android), y
+ * generar las declaraciones 'in vec4 out_*' según lo que exporta cada vertex
+ * shader garantiza compatibilidad estricta con drivers móviles Adreno/Mali.
+ */
+static const char *kTevFragmentBody =
+    "uniform sampler2D u_tex0;\n"
+    "uniform sampler2D u_tex1;\n"
+    "uniform sampler2D u_tex2;\n"
+    "uniform int u_tev_enabled;\n"
+    "uniform uint u_tev_source[6];\n"
+    "uniform uint u_tev_operand[6];\n"
+    "uniform uint u_tev_combiner[6];\n"
+    "uniform vec4 u_tev_color[6];\n"
+    "uniform vec2 u_tev_scale[6];\n"
+    "uniform vec4 u_tev_buf_color;\n"
+    "uniform uint u_tev_update_buf;\n"
     "out vec4 frag_color;\n"
+    "\n"
+    "vec4 tev_pick_src(uint id, vec4 prim, vec4 t0, vec4 t1, vec4 t2, vec4 pbuf, vec4 cst, vec4 prev) {\n"
+    "    if (id == 0u) return prim;\n"
+    "    if (id == 3u) return t0;\n"
+    "    if (id == 4u) return t1;\n"
+    "    if (id == 5u) return t2;\n"
+    "    if (id == 13u) return pbuf;\n"
+    "    if (id == 14u) return cst;\n"
+    "    if (id == 15u) return prev;\n"
+    "    return vec4(0.0);\n"
+    "}\n"
+    "\n"
+    "vec3 tev_rgb_op(vec4 s, uint op) {\n"
+    "    if (op == 0u) return s.rgb;\n"
+    "    if (op == 1u) return vec3(1.0) - s.rgb;\n"
+    "    if (op == 2u) return s.aaa;\n"
+    "    if (op == 3u) return vec3(1.0) - s.aaa;\n"
+    "    if (op == 4u) return s.rrr;\n"
+    "    if (op == 5u) return vec3(1.0) - s.rrr;\n"
+    "    if (op == 6u) return s.ggg;\n"
+    "    if (op == 7u) return vec3(1.0) - s.ggg;\n"
+    "    if (op == 8u) return s.bbb;\n"
+    "    if (op == 9u) return vec3(1.0) - s.bbb;\n"
+    "    return s.rgb;\n"
+    "}\n"
+    "\n"
+    "float tev_alpha_op(vec4 s, uint op) {\n"
+    "    if (op == 0u) return s.a;\n"
+    "    if (op == 1u) return 1.0 - s.a;\n"
+    "    if (op == 2u) return s.r;\n"
+    "    if (op == 3u) return 1.0 - s.r;\n"
+    "    if (op == 4u) return s.g;\n"
+    "    if (op == 5u) return 1.0 - s.g;\n"
+    "    if (op == 6u) return s.b;\n"
+    "    if (op == 7u) return 1.0 - s.b;\n"
+    "    return s.a;\n"
+    "}\n"
+    "\n"
+    "vec3 tev_combine_rgb(uint mode, vec3 a, vec3 b, vec3 c) {\n"
+    "    if (mode == 0u) return a;\n"
+    "    if (mode == 1u) return a * b;\n"
+    "    if (mode == 2u) return a + b;\n"
+    "    if (mode == 3u) return a + b - vec3(0.5);\n"
+    "    if (mode == 4u) return mix(b, a, c);\n"
+    "    if (mode == 5u) return a - b;\n"
+    "    if (mode == 6u || mode == 7u) return vec3(4.0 * dot(a - vec3(0.5), b - vec3(0.5)));\n"
+    "    if (mode == 8u) return a * b + c;\n"
+    "    if (mode == 9u) return (a + b) * c;\n"
+    "    return a;\n"
+    "}\n"
+    "\n"
+    "float tev_combine_alpha(uint mode, float a, float b, float c) {\n"
+    "    if (mode == 0u) return a;\n"
+    "    if (mode == 1u) return a * b;\n"
+    "    if (mode == 2u) return a + b;\n"
+    "    if (mode == 3u) return a + b - 0.5;\n"
+    "    if (mode == 4u) return mix(b, a, c);\n"
+    "    if (mode == 5u) return a - b;\n"
+    "    if (mode == 8u) return a * b + c;\n"
+    "    if (mode == 9u) return (a + b) * c;\n"
+    "    return a;\n"
+    "}\n"
+    "\n"
     "void main() {\n"
-    "    frag_color = out_color;\n"
+    "    vec4 prim = caronte_primary_color();\n"
+    "    if (u_tev_enabled == 0) {\n"
+    "        frag_color = prim;\n"
+    "        return;\n"
+    "    }\n"
+    "    vec2 uv0 = caronte_uv0();\n"
+    "    vec2 uv1 = caronte_uv1();\n"
+    "    vec2 uv2 = caronte_uv2();\n"
+    "    vec4 t0 = texture(u_tex0, vec2(uv0.x, 1.0 - uv0.y));\n"
+    "    vec4 t1 = texture(u_tex1, vec2(uv1.x, 1.0 - uv1.y));\n"
+    "    vec4 t2 = texture(u_tex2, vec2(uv2.x, 1.0 - uv2.y));\n"
+    "    vec4 prev = prim;\n"
+    "    vec4 prev_buf = u_tev_buf_color;\n"
+    "    for (int s = 0; s < 6; ++s) {\n"
+    "        uint src = u_tev_source[s];\n"
+    "        uint op = u_tev_operand[s];\n"
+    "        uint cmb = u_tev_combiner[s];\n"
+    "        vec4 cst = u_tev_color[s];\n"
+    "        vec4 rs0 = tev_pick_src(src & 0xFu, prim, t0, t1, t2, prev_buf, cst, prev);\n"
+    "        vec4 rs1 = tev_pick_src((src >> 4u) & 0xFu, prim, t0, t1, t2, prev_buf, cst, prev);\n"
+    "        vec4 rs2 = tev_pick_src((src >> 8u) & 0xFu, prim, t0, t1, t2, prev_buf, cst, prev);\n"
+    "        vec4 as0 = tev_pick_src((src >> 16u) & 0xFu, prim, t0, t1, t2, prev_buf, cst, prev);\n"
+    "        vec4 as1 = tev_pick_src((src >> 20u) & 0xFu, prim, t0, t1, t2, prev_buf, cst, prev);\n"
+    "        vec4 as2 = tev_pick_src((src >> 24u) & 0xFu, prim, t0, t1, t2, prev_buf, cst, prev);\n"
+    "        vec3 ra = tev_rgb_op(rs0, op & 0xFu);\n"
+    "        vec3 rb = tev_rgb_op(rs1, (op >> 4u) & 0xFu);\n"
+    "        vec3 rc = tev_rgb_op(rs2, (op >> 8u) & 0xFu);\n"
+    "        float aa = tev_alpha_op(as0, (op >> 12u) & 0x7u);\n"
+    "        float ab = tev_alpha_op(as1, (op >> 16u) & 0x7u);\n"
+    "        float ac = tev_alpha_op(as2, (op >> 20u) & 0x7u);\n"
+    "        uint rgb_mode = cmb & 0xFu;\n"
+    "        uint alpha_mode = (cmb >> 16u) & 0xFu;\n"
+    "        vec3 out_rgb = clamp(tev_combine_rgb(rgb_mode, ra, rb, rc) * u_tev_scale[s].x, 0.0, 1.0);\n"
+    "        float out_a = (rgb_mode == 7u)\n"
+    "            ? out_rgb.r\n"
+    "            : clamp(tev_combine_alpha(alpha_mode, aa, ab, ac) * u_tev_scale[s].y, 0.0, 1.0);\n"
+    "        vec4 next_prev = vec4(out_rgb, out_a);\n"
+    "        if (s < 4) {\n"
+    "            if ((u_tev_update_buf & (1u << (8u + uint(s)))) != 0u) prev_buf.rgb = next_prev.rgb;\n"
+    "            if ((u_tev_update_buf & (1u << (12u + uint(s)))) != 0u) prev_buf.a = next_prev.a;\n"
+    "        }\n"
+    "        prev = next_prev;\n"
+    "    }\n"
+    "    frag_color = prev;\n"
     "}\n";
 
 static void gles_set_error(CaronteGles *gles, const char *msg) {
@@ -26,6 +156,51 @@ static int gles_range_valid(uint32_t mem_base, uint32_t mem_size, uint32_t addr,
         return 0;
     }
     return (addr - mem_base) <= (mem_size - len);
+}
+
+static int gles_vs_declares_output(const char *vert_src, const char *sym) {
+    return vert_src && sym && strstr(vert_src, sym) != NULL;
+}
+
+static char *gles_build_default_fragment(const char *vert_src) {
+    int has_color = gles_vs_declares_output(vert_src, "out_color");
+    int has_uv0 = gles_vs_declares_output(vert_src, "out_texcoord0");
+    int has_uv1 = gles_vs_declares_output(vert_src, "out_texcoord1");
+    int has_uv2 = gles_vs_declares_output(vert_src, "out_texcoord2");
+
+    size_t body_len = strlen(kTevFragmentBody);
+    size_t cap = body_len + 1024u;
+    char *buf = (char *)malloc(cap);
+    if (!buf) {
+        return NULL;
+    }
+    int n = snprintf(
+        buf,
+        cap,
+        "#version 300 es\n"
+        "precision highp float;\n"
+        "precision highp int;\n"
+        "%s%s%s%s"
+        "vec4 caronte_primary_color() { return %s; }\n"
+        "vec2 caronte_uv0() { return %s; }\n"
+        "vec2 caronte_uv1() { return %s; }\n"
+        "vec2 caronte_uv2() { return %s; }\n"
+        "%s",
+        has_color ? "in vec4 out_color;\n" : "",
+        has_uv0 ? "in vec4 out_texcoord0;\n" : "",
+        has_uv1 ? "in vec4 out_texcoord1;\n" : "",
+        has_uv2 ? "in vec4 out_texcoord2;\n" : "",
+        has_color ? "out_color" : "vec4(1.0)",
+        has_uv0 ? "out_texcoord0.xy" : "vec2(0.0)",
+        has_uv1 ? "out_texcoord1.xy" : "vec2(0.0)",
+        has_uv2 ? "out_texcoord2.xy" : "vec2(0.0)",
+        kTevFragmentBody
+    );
+    if (n < 0 || (size_t)n >= cap) {
+        free(buf);
+        return NULL;
+    }
+    return buf;
 }
 
 static GLuint gles_compile_shader(CaronteGles *gles, GLenum type, const char *src) {
@@ -77,10 +252,18 @@ int caronte_gles_init(CaronteGles *gles, uint32_t width, uint32_t height) {
 
     glGenFramebuffers(1, &gles->fbo);
     glGenTextures(1, &gles->color_tex);
+    glGenTextures((GLsizei)CARONTE_GLES_MAX_TEX_UNITS, gles->tex_units);
+    glGenTextures(1, &gles->fallback_tex);
     glGenRenderbuffers(1, &gles->depth_rbo);
     glGenVertexArrays(1, &gles->vao);
     glGenBuffers((GLsizei)CARONTE_GLES_MAX_ATTR_BUFS, gles->vbos);
     glGenBuffers(1, &gles->ebo);
+
+    static const uint8_t kWhitePixel[4] = {255u, 255u, 255u, 255u};
+    glBindTexture(GL_TEXTURE_2D, gles->fallback_tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, kWhitePixel);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
 
     glBindTexture(GL_TEXTURE_2D, gles->color_tex);
     glTexImage2D(
@@ -149,6 +332,12 @@ void caronte_gles_destroy(CaronteGles *gles) {
         glDeleteRenderbuffers(1, &gles->depth_rbo);
         gles->depth_rbo = 0u;
     }
+    if (gles->fallback_tex) {
+        glDeleteTextures(1, &gles->fallback_tex);
+        gles->fallback_tex = 0u;
+    }
+    glDeleteTextures((GLsizei)CARONTE_GLES_MAX_TEX_UNITS, gles->tex_units);
+    memset(gles->tex_units, 0, sizeof(gles->tex_units));
     if (gles->color_tex) {
         glDeleteTextures(1, &gles->color_tex);
         gles->color_tex = 0u;
@@ -157,6 +346,9 @@ void caronte_gles_destroy(CaronteGles *gles) {
         glDeleteFramebuffers(1, &gles->fbo);
         gles->fbo = 0u;
     }
+    free(gles->tex_decode_buf);
+    gles->tex_decode_buf = NULL;
+    gles->tex_decode_cap = 0u;
     gles->active_program = -1;
 }
 
@@ -187,9 +379,21 @@ int caronte_gles_register_program(
     if (vs == 0u) {
         return 0;
     }
-    GLuint fs = gles_compile_shader(
-        gles, GL_FRAGMENT_SHADER, frag_src ? frag_src : kDefaultFragmentShader
-    );
+
+    char *generated_fs = NULL;
+    const char *effective_fs = frag_src;
+    if (!effective_fs) {
+        generated_fs = gles_build_default_fragment(vert_src);
+        if (!generated_fs) {
+            glDeleteShader(vs);
+            gles_set_error(gles, "Sin memoria al construir fragment shader TEV");
+            return 0;
+        }
+        effective_fs = generated_fs;
+    }
+
+    GLuint fs = gles_compile_shader(gles, GL_FRAGMENT_SHADER, effective_fs);
+    free(generated_fs);
     if (fs == 0u) {
         glDeleteShader(vs);
         return 0;
@@ -236,6 +440,17 @@ int caronte_gles_register_program(
     entry->entrypoint = entrypoint;
     entry->program = prog;
     entry->loc_c = glGetUniformLocation(prog, "c");
+    entry->loc_tex[0] = glGetUniformLocation(prog, "u_tex0");
+    entry->loc_tex[1] = glGetUniformLocation(prog, "u_tex1");
+    entry->loc_tex[2] = glGetUniformLocation(prog, "u_tex2");
+    entry->loc_tev_enabled = glGetUniformLocation(prog, "u_tev_enabled");
+    entry->loc_tev_source = glGetUniformLocation(prog, "u_tev_source");
+    entry->loc_tev_operand = glGetUniformLocation(prog, "u_tev_operand");
+    entry->loc_tev_combiner = glGetUniformLocation(prog, "u_tev_combiner");
+    entry->loc_tev_color = glGetUniformLocation(prog, "u_tev_color");
+    entry->loc_tev_scale = glGetUniformLocation(prog, "u_tev_scale");
+    entry->loc_tev_buf_color = glGetUniformLocation(prog, "u_tev_buf_color");
+    entry->loc_tev_update_buf = glGetUniformLocation(prog, "u_tev_update_buf");
     entry->used = 1u;
     gles->active_program = slot;
     if (out_program_id) {
@@ -340,6 +555,191 @@ static int gles_attr_type_info(uint32_t type_code, GLenum *gl_type, uint32_t *el
     }
 }
 
+static GLint gles_wrap_mode(uint32_t mode) {
+    switch (mode & 0x7u) {
+    case 2u:
+        return GL_REPEAT;
+    case 3u:
+        return GL_MIRRORED_REPEAT;
+    case 0u:
+    case 1u:
+    default:
+        return GL_CLAMP_TO_EDGE;
+    }
+}
+
+static void gles_bind_textures(
+    CaronteGles *gles,
+    const CarontePica *pica,
+    const CaronteGlesProgram *prog
+) {
+    static const uint32_t kDimRegs[3] = {
+        CARONTE_PICA_REG_TEXUNIT0_DIM,
+        CARONTE_PICA_REG_TEXUNIT1_DIM,
+        CARONTE_PICA_REG_TEXUNIT2_DIM
+    };
+    static const uint32_t kParamRegs[3] = {
+        CARONTE_PICA_REG_TEXUNIT0_PARAM,
+        CARONTE_PICA_REG_TEXUNIT1_PARAM,
+        CARONTE_PICA_REG_TEXUNIT2_PARAM
+    };
+    static const uint32_t kAddrRegs[3] = {
+        CARONTE_PICA_REG_TEXUNIT0_ADDR1,
+        CARONTE_PICA_REG_TEXUNIT1_ADDR,
+        CARONTE_PICA_REG_TEXUNIT2_ADDR
+    };
+    static const uint32_t kTypeRegs[3] = {
+        CARONTE_PICA_REG_TEXUNIT0_TYPE,
+        CARONTE_PICA_REG_TEXUNIT1_TYPE,
+        CARONTE_PICA_REG_TEXUNIT2_TYPE
+    };
+
+    uint32_t cfg = pica->regs[CARONTE_PICA_REG_TEXUNIT_CONFIG];
+    for (uint32_t u = 0u; u < CARONTE_GLES_MAX_TEX_UNITS; ++u) {
+        glActiveTexture((GLenum)(GL_TEXTURE0 + u));
+        if (prog->loc_tex[u] >= 0) {
+            glUniform1i(prog->loc_tex[u], (GLint)u);
+        }
+        if ((cfg & (1u << u)) == 0u) {
+            glBindTexture(GL_TEXTURE_2D, gles->fallback_tex);
+            continue;
+        }
+
+        uint32_t dim = pica->regs[kDimRegs[u]];
+        uint32_t height = dim & 0x7FFu;
+        uint32_t width = (dim >> 16) & 0x7FFu;
+        uint32_t addr = (pica->regs[kAddrRegs[u]] & 0x1FFFFFFFu) << 3;
+        CarontePicaTexFormat fmt = (CarontePicaTexFormat)(pica->regs[kTypeRegs[u]] & 0xFu);
+        uint32_t src_bytes = caronte_pica_tex_byte_size(fmt, width, height);
+
+        if (src_bytes == 0u
+            || !gles_range_valid(pica->cur_mem_base, pica->cur_mem_size, addr, src_bytes)) {
+            glBindTexture(GL_TEXTURE_2D, gles->fallback_tex);
+            continue;
+        }
+
+        uint32_t dst_bytes = width * height * 4u;
+        if (gles->tex_decode_cap < dst_bytes) {
+            uint8_t *grown = (uint8_t *)realloc(gles->tex_decode_buf, dst_bytes);
+            if (!grown) {
+                glBindTexture(GL_TEXTURE_2D, gles->fallback_tex);
+                continue;
+            }
+            gles->tex_decode_buf = grown;
+            gles->tex_decode_cap = dst_bytes;
+        }
+
+        const uint8_t *src_ptr = pica->cur_mem + (addr - pica->cur_mem_base);
+        if (!caronte_pica_tex_decode_rgba8(
+                src_ptr, src_bytes, fmt, width, height, gles->tex_decode_buf, gles->tex_decode_cap
+            )) {
+            glBindTexture(GL_TEXTURE_2D, gles->fallback_tex);
+            continue;
+        }
+
+        uint32_t param = pica->regs[kParamRegs[u]];
+        GLint mag_filter = (param & (1u << 1)) ? GL_LINEAR : GL_NEAREST;
+        GLint min_filter = (param & (1u << 2)) ? GL_LINEAR : GL_NEAREST;
+        GLint wrap_t = gles_wrap_mode((param >> 8) & 0x7u);
+        GLint wrap_s = gles_wrap_mode((param >> 12) & 0x7u);
+
+        glBindTexture(GL_TEXTURE_2D, gles->tex_units[u]);
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+        glTexImage2D(
+            GL_TEXTURE_2D,
+            0,
+            GL_RGBA8,
+            (GLsizei)width,
+            (GLsizei)height,
+            0,
+            GL_RGBA,
+            GL_UNSIGNED_BYTE,
+            gles->tex_decode_buf
+        );
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, mag_filter);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, min_filter);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, wrap_s);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, wrap_t);
+    }
+    glActiveTexture(GL_TEXTURE0);
+}
+
+static void gles_upload_tev_state(const CarontePica *pica, const CaronteGlesProgram *prog) {
+    if (prog->loc_tev_enabled < 0) {
+        return;
+    }
+
+    GLuint sources[CARONTE_GLES_TEV_STAGES];
+    GLuint operands[CARONTE_GLES_TEV_STAGES];
+    GLuint combiners[CARONTE_GLES_TEV_STAGES];
+    GLfloat colors[CARONTE_GLES_TEV_STAGES * 4u];
+    GLfloat scales[CARONTE_GLES_TEV_STAGES * 2u];
+    int any_tev = 0;
+
+    for (uint32_t s = 0u; s < CARONTE_GLES_TEV_STAGES; ++s) {
+        uint32_t base = kTevStageBases[s];
+        uint32_t src = pica->regs[base + 0u];
+        uint32_t op = pica->regs[base + 1u];
+        uint32_t cmb = pica->regs[base + 2u];
+        uint32_t col = pica->regs[base + 3u];
+        uint32_t scl = pica->regs[base + 4u];
+        if (src || op || cmb || col || scl) {
+            any_tev = 1;
+        }
+        sources[s] = src;
+        operands[s] = op;
+        combiners[s] = cmb;
+        colors[s * 4u + 0u] = (float)(col & 0xFFu) / 255.0f;
+        colors[s * 4u + 1u] = (float)((col >> 8) & 0xFFu) / 255.0f;
+        colors[s * 4u + 2u] = (float)((col >> 16) & 0xFFu) / 255.0f;
+        colors[s * 4u + 3u] = (float)((col >> 24) & 0xFFu) / 255.0f;
+        uint32_t rgb_shift = scl & 0x3u;
+        uint32_t alpha_shift = (scl >> 16) & 0x3u;
+        if (rgb_shift > 2u) {
+            rgb_shift = 2u;
+        }
+        if (alpha_shift > 2u) {
+            alpha_shift = 2u;
+        }
+        scales[s * 2u + 0u] = (float)(1u << rgb_shift);
+        scales[s * 2u + 1u] = (float)(1u << alpha_shift);
+    }
+
+    glUniform1i(prog->loc_tev_enabled, any_tev);
+    if (!any_tev) {
+        return;
+    }
+
+    if (prog->loc_tev_source >= 0) {
+        glUniform1uiv(prog->loc_tev_source, (GLsizei)CARONTE_GLES_TEV_STAGES, sources);
+    }
+    if (prog->loc_tev_operand >= 0) {
+        glUniform1uiv(prog->loc_tev_operand, (GLsizei)CARONTE_GLES_TEV_STAGES, operands);
+    }
+    if (prog->loc_tev_combiner >= 0) {
+        glUniform1uiv(prog->loc_tev_combiner, (GLsizei)CARONTE_GLES_TEV_STAGES, combiners);
+    }
+    if (prog->loc_tev_color >= 0) {
+        glUniform4fv(prog->loc_tev_color, (GLsizei)CARONTE_GLES_TEV_STAGES, colors);
+    }
+    if (prog->loc_tev_scale >= 0) {
+        glUniform2fv(prog->loc_tev_scale, (GLsizei)CARONTE_GLES_TEV_STAGES, scales);
+    }
+    if (prog->loc_tev_buf_color >= 0) {
+        uint32_t bc = pica->regs[CARONTE_PICA_REG_TEXENV_BUFFER_COLOR];
+        glUniform4f(
+            prog->loc_tev_buf_color,
+            (float)(bc & 0xFFu) / 255.0f,
+            (float)((bc >> 8) & 0xFFu) / 255.0f,
+            (float)((bc >> 16) & 0xFFu) / 255.0f,
+            (float)((bc >> 24) & 0xFFu) / 255.0f
+        );
+    }
+    if (prog->loc_tev_update_buf >= 0) {
+        glUniform1ui(prog->loc_tev_update_buf, pica->regs[CARONTE_PICA_REG_TEXENV_UPDATE_BUFFER]);
+    }
+}
+
 static void gles_apply_pipeline_state(const CaronteGles *gles, const CarontePica *pica) {
     float half_w = caronte_pica_float24_to_f32(pica->regs[CARONTE_PICA_REG_VIEWPORT_WIDTH]);
     float half_h = caronte_pica_float24_to_f32(pica->regs[CARONTE_PICA_REG_VIEWPORT_HEIGHT]);
@@ -435,6 +835,8 @@ static void gles_draw_common(
             &pica->vsh_float_uniforms[0][0]
         );
     }
+    gles_bind_textures(gles, pica, prog);
+    gles_upload_tev_state(pica, prog);
 
     glBindVertexArray(gles->vao);
     uint32_t enabled_mask = 0u;
