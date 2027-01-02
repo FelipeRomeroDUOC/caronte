@@ -152,7 +152,12 @@ def _cmd_apply(args: argparse.Namespace) -> int:
     static_entries = [(game.layout.text.address, "arm"), *disc.entry_points]
     merged_entries = merge_entry_points(static_entries, hints)
 
-    result = recompile_text(game.code, game.layout, entry_points=merged_entries)
+    result = recompile_text(
+        game.code,
+        game.layout,
+        entry_points=merged_entries,
+        allow_svc_hooks=bool(args.svc_hooks),
+    )
     if not result.lifted_functions:
         raise RecompilerError("No se encontraron funciones ARM para recompilar.")
 
@@ -203,6 +208,7 @@ def _cmd_apply(args: argparse.Namespace) -> int:
         "total_instructions": total_insns,
         "translated_instructions": total_insns - unsupported_insns,
         "unsupported_instructions": unsupported_insns,
+        "svc_hooks": bool(args.svc_hooks),
         "c_files": len(c_files),
         "shaders_translated": translated_shaders,
         "shaders_skipped": skipped_shaders,
@@ -269,6 +275,11 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=500,
         help="Funciones por archivo .c (0 genera un único functions.c).",
+    )
+    p_apply.add_argument(
+        "--svc-hooks",
+        action="store_true",
+        help="Traduce instrucciones svc a llamadas caronte_svc() para enlazar con caronte/hle.",
     )
     p_apply.set_defaults(handler=_cmd_apply)
 

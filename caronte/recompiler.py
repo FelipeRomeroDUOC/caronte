@@ -49,8 +49,10 @@ def recompile_text(
     code: bytes,
     layout: MemoryLayout,
     entry_points: Iterable[tuple[int, CpuMode]] | None = None,
+    *,
+    allow_svc_hooks: bool = False,
 ) -> RecompileResult:
-    """Construye el CFG y traduce todas las funciones ARM alcanzables sin cortes artificiales."""
+    """Construye el CFG y traduce todas las funciones ARM y Thumb alcanzables sin cortes artificiales."""
     cfg = build_cfg(code, layout, entry_points=entry_points)
     text_start = layout.text.address
     text_end = text_start + layout.text.size
@@ -86,6 +88,7 @@ def recompile_text(
             func_name=f"fn_{func_addr:08X}",
             known_functions=all_functions,
             include_helpers=False,
+            allow_svc_hooks=allow_svc_hooks,
         )
         lifted_functions[func_addr] = res
         for unsup in res.unsupported:

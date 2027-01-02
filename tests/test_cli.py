@@ -162,3 +162,38 @@ def test_cli_diff_exit_codes_for_match_and_mismatch(tmp_path, capsys) -> None:
     fail_payload = json.loads(capsys.readouterr().out)
     assert fail_payload["passed"] is False
     assert diff_out.is_file()
+
+
+def test_cli_apply_with_svc_hooks_emits_caronte_svc(tmp_path) -> None:
+    text = bytearray(0x1000)
+    # 0x100000: svc #0x28 ; bx lr
+    struct.pack_into("<II", text, 0x00, 0xEF000028, 0xE12FFF1E)
+    code_bytes = bytes(text) + bytes(0x1000) + bytes(0x1000)
+    rom = tmp_path / "svc_rom.3ds"
+    rom.write_bytes(
+        _build_fake_3ds(
+            code_bytes=code_bytes,
+            title_id=0x0004000000999901,
+            product_code="CTR-P-SVCT",
+            text_section=(0x00100000, 1, 0x1000),
+            rodata_section=(0x00101000, 1, 0x100),
+            data_section=(0x00102000, 1, 0x100),
+        )
+    )
+    kit = tmp_path / "svc.crtkit"
+    assert main(["kit-build", str(rom), "-o", str(kit)]) == 0
+
+    out_no_hooks = tmp_path / "no_hooks"
+    out_with_hooks = tmp_path / "with_hooks"
+    assert main(["apply", str(rom), str(kit), "-o", str(out_no_hooks), "--chunk-size", "0"]) == 0
+    assert main(["apply", str(rom), str(kit), "-o", str(out_with_hooks), "--chunk-size", "0", "--svc-hooks"]) == 0
+
+    rep_off = json.loads((out_no_hooks / "report.json").read_text(encoding="utf-8"))
+    rep_on = json.loads((out_with_hooks / "report.json").read_text(encoding="utf-8"))
+    assert rep_off["svc_hooks"] is False
+    assert rep_off["unsupported_instructions"] == 1
+    assert rep_on["svc_hooks"] is True
+    assert rep_on["unsupported_instructions"] == 0
+    assert "caronte_svc(cpu, mem, mem_base, mem_size, 0x28u);" in (
+        out_with_hooks / "functions.c"
+    ).read_text(encoding="utf-8")

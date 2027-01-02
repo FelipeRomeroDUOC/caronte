@@ -257,3 +257,94 @@ def test_recompiles_arm_to_thumb_interworking_blx() -> None:
     snap = _snapshot(code, regs={0: 5, 13: 0x00100800})
     ver = verify_candidate(snap, c_unit, check_flags=True)
     assert ver.passed is True, ver.format_feedback()
+
+
+def test_recompile_text_with_svc_hooks_links_and_runs_against_hle_runtime(tmp_path) -> None:
+    import ctypes
+    from pathlib import Path
+    import struct
+    from caronte.verifier import _CtypesCpu
+
+    # 0x100000: push {lr}; bl 0x100010; svc #0x28 (GetSystemTick); pop {pc}
+    # 0x100010: svc #0x01 (ControlMemory COMMIT); bx lr
+    code = struct.pack(
+        "<IIIIII",
+        0xE92D4000,  # 0x100000: push {lr}
+        0xEB000001,  # 0x100004: bl   0x100010 (PC=0x10000C + 4 = 0x100010)
+        0xEF000028,  # 0x100008: svc  #0x28
+        0xE8BD8000,  # pop  {pc}
+        0xEF000001,  # svc  #0x01
+        0xE12FFF1E,  # bx   lr
+    )
+    result = recompile_text(code, _layout(0x00100000, len(code)), allow_svc_hooks=True)
+    assert result.arm_functions == {0x00100000, 0x00100010}
+    assert result.fully_lifted_count == 2
+
+    units = emit_split_c_units(result, 0x00100000, functions_per_file=1)
+    for name, content in units.items():
+        (tmp_path / name).write_text(content, encoding="utf-8")
+
+    hle_dir = Path(__file__).resolve().parent.parent / "caronte" / "hle"
+    hle_sources = sorted(hle_dir.glob("*.c"))
+    assert len(hle_sources) == 8
+
+    driver_c = tmp_path / "runtime_driver.c"
+    driver_c.write_text(
+        "#include <stddef.h>\n"
+        '#include "caronte_runtime.h"\n'
+        "static CaronteRuntime g_rt;\n"
+        "static uint64_t fixed_ticks(void *ud) { (void)ud; return 0x1122334455667788ull; }\n"
+        "int init_runtime(void) {\n"
+        "    CaronteRuntimeConfig cfg = {0};\n"
+        "    cfg.hle_callbacks.get_ticks = fixed_ticks;\n"
+        "    return caronte_runtime_init(&g_rt, &cfg);\n"
+        "}\n"
+        "uint32_t query_state(uint32_t addr) {\n"
+        "    CaronteCpu q = {0};\n"
+        "    q.r[2] = addr;\n"
+        "    caronte_hle_dispatch_svc(&g_rt.hle, &q, NULL, 0u, 0u, 0x02u);\n"
+        "    return q.r[4];\n"
+        "}\n",
+        encoding="utf-8",
+    )
+
+    compiler = _find_c_compiler()
+    obj_files = []
+    for src in [*(tmp_path / n for n in sorted(units) if n.endswith(".c")), *hle_sources, driver_c]:
+        obj = tmp_path / f"{src.stem}.o"
+        flags = ["-c", "-fPIC", "-O1", "-std=c11", "-ffp-contract=off", f"-I{hle_dir}", f"-I{tmp_path}"]
+        if src.parent == hle_dir or src == driver_c:
+            flags.extend(["-Wall", "-Wextra", "-Werror"])
+        proc = subprocess.run([compiler, *flags, "-o", str(obj), str(src)], capture_output=True, text=True)
+        assert proc.returncode == 0, proc.stderr or proc.stdout
+        obj_files.append(str(obj))
+
+    so_path = tmp_path / "linked_game.so"
+    link = subprocess.run(
+        [compiler, "-shared", "-Wl,--no-undefined", "-o", str(so_path), *obj_files, "-lm"],
+        capture_output=True,
+        text=True,
+    )
+    assert link.returncode == 0, link.stderr or link.stdout
+
+    lib = ctypes.CDLL(str(so_path))
+    assert lib.init_runtime() == 1
+    lib.caronte_fn.argtypes = [ctypes.POINTER(_CtypesCpu), ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32]
+    lib.query_state.argtypes = [ctypes.c_uint32]
+    lib.query_state.restype = ctypes.c_uint32
+
+    mem_base = 0x08000000
+    mem = ctypes.create_string_buffer(b"\xCC" * 0x4000, 0x4000)
+    cpu = _CtypesCpu()
+    cpu.r[0] = 3          # ControlMemory COMMIT
+    cpu.r[1] = 0x08001000
+    cpu.r[3] = 0x1000
+    cpu.r[4] = 3          # RW
+    cpu.r[13] = 0x08003800
+    lib.caronte_fn(ctypes.byref(cpu), mem, mem_base, 0x4000)
+
+    # GetSystemTick devolvió el valor exacto en r0:r1 y ControlMemory limpió y registró 0x08001000 como PRIVATE (5).
+    assert cpu.r[0] == 0x55667788
+    assert cpu.r[1] == 0x11223344
+    assert bytes(mem.raw)[0x1000:0x2000] == b"\x00" * 0x1000
+    assert lib.query_state(0x08001000) == 5
