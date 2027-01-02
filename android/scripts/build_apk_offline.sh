@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+# Compila un APK debug arm64-v8a real y firmado 100% offline usando las
+# herramientas oficiales del Android SDK/NDK (CMake, aapt2, javac, d8,
+# zipalign y apksigner), sin depender de descargas de Maven/Gradle.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ANDROID_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+APP_DIR="${ANDROID_DIR}/app"
+
+SDK_DIR="${ANDROID_HOME:-/opt/android-sdk}"
+BUILD_TOOLS="${SDK_DIR}/build-tools/35.0.0"
+PLATFORM_JAR="${SDK_DIR}/platforms/android-35/android.jar"
+NDK_DIR="${ANDROID_NDK_HOME:-${SDK_DIR}/ndk/27.3.13750724}"
+CMAKE_BIN="${SDK_DIR}/cmake/3.22.1/bin/cmake"
+NINJA_BIN="${SDK_DIR}/cmake/3.22.1/bin/ninja"
+
+OUT_DIR="${1:-${ANDROID_DIR}/build/offline}"
+mkdir -p "${OUT_DIR}"
+OUT_DIR="$(cd "${OUT_DIR}" && pwd)"
+WORK_DIR="${OUT_DIR}/work"
+APK_OUT="${OUT_DIR}/caronte-debug-arm64.apk"
+
+rm -rf "${WORK_DIR}"
+mkdir -p "${WORK_DIR}/classes" "${WORK_DIR}/dex" "${WORK_DIR}/native" "${WORK_DIR}/apk_stage/lib/arm64-v8a"
+
+# 1) Compilar libcaronte_android.so (arm64-v8a) con el CMakeLists.txt real.
+"${CMAKE_BIN}" \
+    -S "${APP_DIR}/src/main/cpp" \
+    -B "${WORK_DIR}/native" \
+    -G Ninja \
+    -DCMAKE_TOOLCHAIN_FILE="${NDK_DIR}/build/cmake/android.toolchain.cmake" \
+    -DANDROID_ABI=arm64-v8a \
+    -DANDROID_PLATFORM=android-26 \
+    -DCMAKE_MAKE_PROGRAM="${NINJA_BIN}" \
+    -DCMAKE_BUILD_TYPE=Release >/dev/null
+
+"${CMAKE_BIN}" --build "${WORK_DIR}/native" >/dev/null
+cp "${WORK_DIR}/native/libcaronte_android.so" "${WORK_DIR}/apk_stage/lib/arm64-v8a/"
+
+# 2) Compilar Java plano -> bytecode -> DEX.
+javac --release 11 \
+    -classpath "${PLATFORM_JAR}" \
+    -d "${WORK_DIR}/classes" \
+    "${APP_DIR}/src/main/java/dev/caronte/CaronteNative.java" \
+    "${APP_DIR}/src/main/java/dev/caronte/MainActivity.java"
+
+"${BUILD_TOOLS}/d8" \
+    --min-api 26 \
+    --lib "${PLATFORM_JAR}" \
+    --output "${WORK_DIR}/dex" \
+    "${WORK_DIR}/classes/dev/caronte/"*.class
+
+# 3) Empaquetar manifiesto con aapt2 (minSdk=26, targetSdk=28) y añadir DEX + .so.
+sed 's|<manifest |<manifest package="dev.caronte" |' \
+    "${APP_DIR}/src/main/AndroidManifest.xml" > "${WORK_DIR}/AndroidManifest.xml"
+
+"${BUILD_TOOLS}/aapt2" link \
+    -I "${PLATFORM_JAR}" \
+    --manifest "${WORK_DIR}/AndroidManifest.xml" \
+    --min-sdk-version 26 \
+    --target-sdk-version 28 \
+    --version-code 1 \
+    --version-name 0.1.0 \
+    -o "${WORK_DIR}/unaligned.apk"
+
+cp "${WORK_DIR}/dex/classes.dex" "${WORK_DIR}/apk_stage/classes.dex"
+(cd "${WORK_DIR}/apk_stage" && zip -q -0 -r "${WORK_DIR}/unaligned.apk" classes.dex lib/arm64-v8a/libcaronte_android.so)
+
+# 4) Alinear páginas y firmar con clave debug efímera.
+"${BUILD_TOOLS}/zipalign" -f -p 4 "${WORK_DIR}/unaligned.apk" "${APK_OUT}"
+
+KEYSTORE="${WORK_DIR}/debug.keystore"
+keytool -genkeypair -noprompt \
+    -keystore "${KEYSTORE}" \
+    -storepass android -keypass android \
+    -alias androiddebugkey \
+    -keyalg RSA -keysize 2048 -validity 365 \
+    -dname "CN=Caronte Debug,O=Caronte,C=CL" >/dev/null 2>&1
+
+"${BUILD_TOOLS}/apksigner" sign \
+    --ks "${KEYSTORE}" \
+    --ks-pass pass:android \
+    --key-pass pass:android \
+    --ks-key-alias androiddebugkey \
+    "${APK_OUT}"
+
+"${BUILD_TOOLS}/apksigner" verify "${APK_OUT}"
+echo "APK_OK=${APK_OUT}"

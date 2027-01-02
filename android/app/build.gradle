@@ -1,0 +1,57 @@
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace 'dev.caronte'
+    compileSdk 35
+    ndkVersion '27.3.13750724'
+
+    defaultConfig {
+        applicationId 'dev.caronte'
+        minSdk 26
+        /* Decisión de proyecto: targetSdk 28 para distribución por GitHub Releases
+         * con actualizaciones OTA, permitiendo ejecutar clang y dlopen() sobre
+         * paquetes compilados en el dispositivo sin bloqueos SELinux W^X.
+         */
+        targetSdk 28
+        versionCode 1
+        versionName '0.1.0'
+
+        ndk {
+            abiFilters 'arm64-v8a'
+        }
+
+        externalNativeBuild {
+            cmake {
+                arguments '-DCMAKE_C_STANDARD=11'
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+        }
+    }
+
+    externalNativeBuild {
+        cmake {
+            path file('src/main/cpp/CMakeLists.txt')
+            version '3.22.1'
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    lint {
+        disable 'ExpiredTargetSdkVersion'
+    }
+}
+
+/* Cero dependencias Java/Kotlin externas para minimizar RAM y peso del APK. */
+dependencies {
+}

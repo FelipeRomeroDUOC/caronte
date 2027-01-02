@@ -32,3 +32,13 @@ __pycache__/
 *.py[cod]
 .venv/
 .pytest_cache/
+
+# Android / Gradle / NDK
+android/.gradle/
+android/local.properties
+android/build/
+android/app/build/
+android/app/.cxx/
+*.apk
+*.aab
+
