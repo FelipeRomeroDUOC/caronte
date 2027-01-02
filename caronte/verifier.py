@@ -99,25 +99,10 @@ _REGISTER_NAMES = (
     "pc",
 )
 
-# Única fuente de verdad del contrato C que ven las funciones candidatas.
+# Única fuente de verdad del contrato C que ven las funciones candidatas y el runtime HLE.
 # Decisión VFP: s[32] almacena los bits crudos IEEE-754 de s0..s31 (d0..d15 son
 # pares adyacentes) para comparar bit a bit sin confundir -0.0, +0.0 o NaN.
-CARONTE_C_PREAMBLE = """\
-#include <stdint.h>
-
-typedef struct {
-    uint32_t r[16];
-    uint32_t s[32];
-    uint32_t cpsr;
-    uint32_t fpscr;
-    uint32_t tls;
-    uint32_t exclusive_addr;
-    uint32_t exclusive_valid;
-} CaronteCpu;
-
-void caronte_fn(CaronteCpu *cpu, uint8_t *mem, uint32_t mem_base, uint32_t mem_size);
-void caronte_svc(CaronteCpu *cpu, uint8_t *mem, uint32_t mem_base, uint32_t mem_size, uint32_t imm);
-"""
+CARONTE_C_PREAMBLE = (Path(__file__).parent / "hle" / "caronte_cpu.h").read_text(encoding="utf-8")
 
 
 class VerifierError(Exception):
