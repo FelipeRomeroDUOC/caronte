@@ -17,6 +17,7 @@ from caronte.verifier import CARONTE_C_PREAMBLE, _CtypesCpu, _find_c_compiler
 
 _HLE_DIR = Path(__file__).resolve().parent.parent / "caronte" / "hle"
 _HLE_C = _HLE_DIR / "caronte_hle.c"
+_SRV_C = _HLE_DIR / "caronte_srv.c"
 
 
 def _build_hle_lib(tmp_path: Path, extra_c: str, lifted_c: str = "") -> ctypes.CDLL:
@@ -25,20 +26,24 @@ def _build_hle_lib(tmp_path: Path, extra_c: str, lifted_c: str = "") -> ctypes.C
     driver_src.write_text(
         "#include <stddef.h>\n"
         '#include "caronte_hle.h"\n'
+        '#include "caronte_srv.h"\n'
         + ("" if not lifted_c else lifted_c + "\n")
         + extra_c
         + "\n",
         encoding="utf-8",
     )
     compiler = _find_c_compiler()
-    hle_obj = tmp_path / "caronte_hle.o"
     c_flags = ["-fPIC", "-O1", "-std=c11", "-Wall", "-Wextra", "-Werror", f"-I{_HLE_DIR}"]
-    comp_hle = subprocess.run(
-        [compiler, "-c", *c_flags, "-o", str(hle_obj), str(_HLE_C)],
-        capture_output=True,
-        text=True,
-    )
-    assert comp_hle.returncode == 0, comp_hle.stderr or comp_hle.stdout
+    objs = []
+    for src in (_HLE_C, _SRV_C):
+        obj = tmp_path / f"{src.stem}.o"
+        comp = subprocess.run(
+            [compiler, "-c", *c_flags, "-o", str(obj), str(src)],
+            capture_output=True,
+            text=True,
+        )
+        assert comp.returncode == 0, comp.stderr or comp.stdout
+        objs.append(str(obj))
 
     driver_flags = [*c_flags, *(["-Wno-unused-function"] if lifted_c else [])]
     proc = subprocess.run(
@@ -48,7 +53,7 @@ def _build_hle_lib(tmp_path: Path, extra_c: str, lifted_c: str = "") -> ctypes.C
             *driver_flags,
             "-o",
             str(so_path),
-            str(hle_obj),
+            *objs,
             str(driver_src),
         ],
         capture_output=True,
@@ -322,3 +327,150 @@ uint32_t break_reason(void) { return g_break_reason; }
 
     _call_svc_helper(lib, cpu, mem, 0x00100000, 0x03)
     assert lib.did_exit() == 1
+
+
+def _read_u32(mem: ctypes.Array, offset: int) -> int:
+    return struct.unpack_from("<I", bytes(mem.raw), offset)[0]
+
+
+def _write_u32(mem: ctypes.Array, offset: int, value: int) -> None:
+    struct.pack_into("<I", mem, offset, value)
+
+
+def test_srv_register_client_enable_notification_and_routing(tmp_path: Path) -> None:
+    lib = _build_hle_lib(
+        tmp_path,
+        """
+#include <string.h>
+static CaronteHleContext g_ctx;
+static CaronteSrv g_srv;
+static uint32_t g_fs_calls = 0;
+static uint16_t g_fs_last_cmd = 0;
+static char g_missing[16];
+
+static uint32_t fake_fs_handler(
+    void *user_data,
+    CaronteCpu *cpu,
+    uint8_t *mem,
+    uint32_t mem_base,
+    uint32_t mem_size,
+    const CaronteIpcRequest *req
+) {
+    (void)user_data; (void)cpu; (void)mem; (void)mem_base; (void)mem_size;
+    g_fs_calls++;
+    g_fs_last_cmd = req->command_id;
+    return 0x00A1B2C3u;
+}
+
+static void on_missing(void *user_data, const char *service_name) {
+    (void)user_data;
+    strncpy(g_missing, service_name, sizeof(g_missing) - 1u);
+    g_missing[sizeof(g_missing) - 1u] = '\\0';
+}
+
+static uint64_t custom_ticks(void *user_data) {
+    return *(uint64_t *)user_data;
+}
+
+static uint64_t g_ticks = 0x55667788u;
+
+void test_init(void) {
+    CaronteHleCallbacks cb = {0};
+    cb.user_data = &g_ticks;
+    cb.get_ticks = custom_ticks;
+    caronte_hle_init(&g_ctx, &cb);
+    caronte_srv_init(&g_srv, &g_ctx);
+    caronte_srv_register(&g_srv, "fs:USER", fake_fs_handler, NULL);
+    caronte_srv_set_missing_callback(&g_srv, on_missing, NULL);
+    caronte_hle_set_active(&g_ctx);
+}
+uint32_t fs_calls(void) { return g_fs_calls; }
+uint32_t fs_last_cmd(void) { return g_fs_last_cmd; }
+const char *last_missing(void) { return g_missing; }
+""",
+    )
+    lib.test_init()
+    lib.last_missing.restype = ctypes.c_char_p
+
+    mem_base = 0x00100000
+    raw = bytearray(0x400)
+    raw[0x40:0x45] = b"srv:\x00"
+    mem = ctypes.create_string_buffer(bytes(raw), len(raw))
+    cpu = _CtypesCpu()
+    cpu.tls = mem_base + 0x200
+    ipc_off = 0x280
+
+    # Verificar que caronte_srv_init no pisó el user_data de get_ticks.
+    _call_svc_helper(lib, cpu, mem, mem_base, 0x28)
+    assert cpu.r[0] == 0x55667788
+
+    # ConnectToPort("srv:")
+    cpu.r[1] = mem_base + 0x40
+    _call_svc_helper(lib, cpu, mem, mem_base, 0x2D)
+    assert cpu.r[0] == 0
+    srv_handle = cpu.r[1]
+
+    # 1) RegisterClient (0x00010002)
+    _write_u32(mem, ipc_off, 0x00010002)
+    cpu.r[0] = srv_handle
+    _call_svc_helper(lib, cpu, mem, mem_base, 0x32)
+    assert cpu.r[0] == 0
+    assert _read_u32(mem, ipc_off) == 0x00010040
+    assert _read_u32(mem, ipc_off + 4) == 0
+
+    # 2) EnableNotification (0x00020000) -> devuelve evento ONESHOT real utilizable
+    _write_u32(mem, ipc_off, 0x00020000)
+    cpu.r[0] = srv_handle
+    _call_svc_helper(lib, cpu, mem, mem_base, 0x32)
+    assert cpu.r[0] == 0
+    assert _read_u32(mem, ipc_off) == 0x00020042
+    assert _read_u32(mem, ipc_off + 4) == 0
+    ev_handle = _read_u32(mem, ipc_off + 12)
+
+    cpu.r[0] = ev_handle
+    _call_svc_helper(lib, cpu, mem, mem_base, 0x24)
+    assert cpu.r[0] == 0x09401BFE  # timeout antes de señalar
+    cpu.r[0] = ev_handle
+    _call_svc_helper(lib, cpu, mem, mem_base, 0x18)
+    assert cpu.r[0] == 0
+    cpu.r[0] = ev_handle
+    _call_svc_helper(lib, cpu, mem, mem_base, 0x24)
+    assert cpu.r[0] == 0
+    cpu.r[0] = ev_handle
+    _call_svc_helper(lib, cpu, mem, mem_base, 0x23)
+    assert cpu.r[0] == 0
+
+    # 3) GetServiceHandle("fs:USER") + enrutamiento real SendSyncRequest
+    _write_u32(mem, ipc_off, 0x00050100)
+    struct.pack_into("<8sI", mem, ipc_off + 4, b"fs:USER\x00", 7)
+    cpu.r[0] = srv_handle
+    _call_svc_helper(lib, cpu, mem, mem_base, 0x32)
+    assert cpu.r[0] == 0
+    assert _read_u32(mem, ipc_off) == 0x00050042
+    assert _read_u32(mem, ipc_off + 4) == 0
+    fs_handle = _read_u32(mem, ipc_off + 12)
+
+    _write_u32(mem, ipc_off, 0x08020040)
+    cpu.r[0] = fs_handle
+    _call_svc_helper(lib, cpu, mem, mem_base, 0x32)
+    assert cpu.r[0] == 0x00A1B2C3
+    assert lib.fs_calls() == 1
+    assert lib.fs_last_cmd() == 0x0802
+
+    # 4) Servicio no registrado ("no:EXIST") -> 0xD88007FA + callback on_missing
+    _write_u32(mem, ipc_off, 0x00050100)
+    struct.pack_into("<8sI", mem, ipc_off + 4, b"no:EXIST", 8)
+    cpu.r[0] = srv_handle
+    _call_svc_helper(lib, cpu, mem, mem_base, 0x32)
+    assert cpu.r[0] == 0
+    assert _read_u32(mem, ipc_off) == 0x00050040
+    assert _read_u32(mem, ipc_off + 4) == 0xD88007FA
+    assert lib.last_missing() == b"no:EXIST"
+
+    # 5) Comando srv: desconocido -> 0xF8C007F4
+    _write_u32(mem, ipc_off, 0x000B0000)
+    cpu.r[0] = srv_handle
+    _call_svc_helper(lib, cpu, mem, mem_base, 0x32)
+    assert cpu.r[0] == 0
+    assert _read_u32(mem, ipc_off) == 0x000B0040
+    assert _read_u32(mem, ipc_off + 4) == 0xF8C007F4

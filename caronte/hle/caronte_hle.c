@@ -112,6 +112,49 @@ void caronte_hle_set_active(CaronteHleContext *ctx) {
     g_active_ctx = ctx;
 }
 
+uint32_t caronte_hle_create_event(
+    CaronteHleContext *ctx,
+    CaronteResetType reset_type,
+    uint32_t *out_handle
+) {
+    if (!ctx || !out_handle) {
+        return CARONTE_RES_INVALID_ADDRESS;
+    }
+    if ((uint32_t)reset_type > CARONTE_RESET_PULSE) {
+        return CARONTE_RES_INVALID_ENUM;
+    }
+    CaronteHandleEntry *entry = alloc_handle(ctx, CARONTE_OBJ_EVENT);
+    if (!entry) {
+        return CARONTE_RES_OUT_OF_HANDLES;
+    }
+    entry->reset_type = (uint32_t)reset_type;
+    entry->signaled = 0u;
+    *out_handle = entry->handle;
+    return CARONTE_RES_OK;
+}
+
+uint32_t caronte_hle_create_session(
+    CaronteHleContext *ctx,
+    const char *port_name,
+    uint32_t *out_handle
+) {
+    if (!ctx || !port_name || !out_handle) {
+        return CARONTE_RES_INVALID_ADDRESS;
+    }
+    size_t len = strlen(port_name);
+    if (len == 0u || len >= CARONTE_HLE_PORT_NAME_MAX) {
+        return CARONTE_RES_INVALID_ADDRESS;
+    }
+    CaronteHandleEntry *entry = alloc_handle(ctx, CARONTE_OBJ_SESSION);
+    if (!entry) {
+        return CARONTE_RES_OUT_OF_HANDLES;
+    }
+    memcpy(entry->port_name, port_name, len);
+    entry->port_name[len] = '\0';
+    *out_handle = entry->handle;
+    return CARONTE_RES_OK;
+}
+
 void caronte_hle_dispatch_svc(
     CaronteHleContext *ctx,
     CaronteCpu *cpu,
@@ -157,20 +200,12 @@ void caronte_hle_dispatch_svc(
     }
 
     case 0x17u: { /* CreateEvent(out* -> r1, resetType = r1) */
-        uint32_t reset_type = cpu->r[1];
-        if (reset_type > CARONTE_RESET_PULSE) {
-            cpu->r[0] = CARONTE_RES_INVALID_ENUM;
-            return;
+        uint32_t handle = 0u;
+        uint32_t res = caronte_hle_create_event(ctx, (CaronteResetType)cpu->r[1], &handle);
+        cpu->r[0] = res;
+        if (res == CARONTE_RES_OK) {
+            cpu->r[1] = handle;
         }
-        CaronteHandleEntry *entry = alloc_handle(ctx, CARONTE_OBJ_EVENT);
-        if (!entry) {
-            cpu->r[0] = CARONTE_RES_OUT_OF_HANDLES;
-            return;
-        }
-        entry->reset_type = reset_type;
-        entry->signaled = 0u;
-        cpu->r[0] = CARONTE_RES_OK;
-        cpu->r[1] = entry->handle;
         return;
     }
 
@@ -243,14 +278,12 @@ void caronte_hle_dispatch_svc(
             cpu->r[0] = CARONTE_RES_INVALID_ADDRESS;
             return;
         }
-        CaronteHandleEntry *entry = alloc_handle(ctx, CARONTE_OBJ_SESSION);
-        if (!entry) {
-            cpu->r[0] = CARONTE_RES_OUT_OF_HANDLES;
-            return;
+        uint32_t handle = 0u;
+        uint32_t res = caronte_hle_create_session(ctx, name, &handle);
+        cpu->r[0] = res;
+        if (res == CARONTE_RES_OK) {
+            cpu->r[1] = handle;
         }
-        memcpy(entry->port_name, name, sizeof(entry->port_name));
-        cpu->r[0] = CARONTE_RES_OK;
-        cpu->r[1] = entry->handle;
         return;
     }
 
@@ -278,8 +311,11 @@ void caronte_hle_dispatch_svc(
         req.command_id = (uint16_t)(header >> 16);
         req.normal_params = (uint8_t)((header >> 6) & 0x3Fu);
         req.translate_params = (uint8_t)(header & 0x3Fu);
+        void *ipc_ctx = ctx->callbacks.ipc_user_data
+            ? ctx->callbacks.ipc_user_data
+            : ctx->callbacks.user_data;
         cpu->r[0] = ctx->callbacks.on_ipc_request(
-            ctx->callbacks.user_data, cpu, mem, mem_base, mem_size, &req
+            ipc_ctx, cpu, mem, mem_base, mem_size, &req
         );
         return;
     }

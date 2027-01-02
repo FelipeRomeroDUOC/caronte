@@ -20,6 +20,7 @@
 #define CARONTE_RES_OK 0x00000000u
 #define CARONTE_RES_TIMEOUT 0x09401BFEu
 #define CARONTE_RES_OUT_OF_HANDLES 0xC8601801u
+#define CARONTE_RES_PORT_NOT_FOUND 0xD88007FAu
 #define CARONTE_RES_INVALID_ENUM 0xD8E007EDu
 #define CARONTE_RES_INVALID_HANDLE 0xD8E007F7u
 #define CARONTE_RES_INVALID_ADDRESS 0xE0E01BF5u
@@ -59,17 +60,22 @@ typedef struct {
     uint8_t translate_params;
 } CaronteIpcRequest;
 
+typedef uint32_t (*CaronteIpcHandler)(
+    void *user_data,
+    CaronteCpu *cpu,
+    uint8_t *mem,
+    uint32_t mem_base,
+    uint32_t mem_size,
+    const CaronteIpcRequest *req
+);
+
 typedef struct {
     void *user_data;
+    /* Puntero separado para que un despachador IPC (p. ej. caronte_srv) no
+     * sobrescriba el user_data de los callbacks de plataforma. */
+    void *ipc_user_data;
     uint64_t (*get_ticks)(void *user_data);
-    uint32_t (*on_ipc_request)(
-        void *user_data,
-        CaronteCpu *cpu,
-        uint8_t *mem,
-        uint32_t mem_base,
-        uint32_t mem_size,
-        const CaronteIpcRequest *req
-    );
+    CaronteIpcHandler on_ipc_request;
     void (*on_unimplemented_svc)(void *user_data, uint32_t imm, CaronteCpu *cpu);
     void (*on_exit)(void *user_data);
     void (*on_break)(void *user_data, uint32_t reason);
@@ -88,6 +94,16 @@ typedef struct {
 
 void caronte_hle_init(CaronteHleContext *ctx, const CaronteHleCallbacks *callbacks);
 void caronte_hle_set_active(CaronteHleContext *ctx);
+uint32_t caronte_hle_create_event(
+    CaronteHleContext *ctx,
+    CaronteResetType reset_type,
+    uint32_t *out_handle
+);
+uint32_t caronte_hle_create_session(
+    CaronteHleContext *ctx,
+    const char *port_name,
+    uint32_t *out_handle
+);
 void caronte_hle_dispatch_svc(
     CaronteHleContext *ctx,
     CaronteCpu *cpu,
