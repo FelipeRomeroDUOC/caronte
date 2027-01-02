@@ -20,8 +20,10 @@
 #define CARONTE_RES_OK 0x00000000u
 #define CARONTE_RES_TIMEOUT 0x09401BFEu
 #define CARONTE_RES_OUT_OF_HANDLES 0xC8601801u
+#define CARONTE_RES_OUT_OF_MEMORY 0xC860180Au
 #define CARONTE_RES_PORT_NOT_FOUND 0xD88007FAu
 #define CARONTE_RES_INVALID_ENUM 0xD8E007EDu
+#define CARONTE_RES_MISALIGNED 0xD8E007F1u
 #define CARONTE_RES_INVALID_HANDLE 0xD8E007F7u
 #define CARONTE_RES_INVALID_ADDRESS 0xE0E01BF5u
 #define CARONTE_RES_NOT_IMPLEMENTED 0xF8C007F4u
@@ -39,7 +41,8 @@ typedef enum {
     CARONTE_OBJ_FREE = 0,
     CARONTE_OBJ_EVENT = 1,
     CARONTE_OBJ_MUTEX = 2,
-    CARONTE_OBJ_SESSION = 3
+    CARONTE_OBJ_SESSION = 3,
+    CARONTE_OBJ_MEMBLOCK = 4
 } CaronteHandleKind;
 
 typedef struct {
@@ -69,13 +72,24 @@ typedef uint32_t (*CaronteIpcHandler)(
     const CaronteIpcRequest *req
 );
 
+typedef void (*CaronteMemSvcHandler)(
+    void *user_data,
+    CaronteCpu *cpu,
+    uint8_t *mem,
+    uint32_t mem_base,
+    uint32_t mem_size,
+    uint32_t imm
+);
+
 typedef struct {
     void *user_data;
-    /* Puntero separado para que un despachador IPC (p. ej. caronte_srv) no
-     * sobrescriba el user_data de los callbacks de plataforma. */
+    /* Punteros separados para que los módulos IPC y memoria no pisen el
+     * user_data de los callbacks de plataforma. */
     void *ipc_user_data;
+    void *mem_user_data;
     uint64_t (*get_ticks)(void *user_data);
     CaronteIpcHandler on_ipc_request;
+    CaronteMemSvcHandler on_memory_svc;
     void (*on_unimplemented_svc)(void *user_data, uint32_t imm, CaronteCpu *cpu);
     void (*on_exit)(void *user_data);
     void (*on_break)(void *user_data, uint32_t reason);
@@ -103,6 +117,15 @@ uint32_t caronte_hle_create_session(
     CaronteHleContext *ctx,
     const char *port_name,
     uint32_t *out_handle
+);
+uint32_t caronte_hle_create_memblock(
+    CaronteHleContext *ctx,
+    uint32_t *out_handle
+);
+int caronte_hle_has_handle(
+    CaronteHleContext *ctx,
+    uint32_t handle,
+    CaronteHandleKind kind
 );
 void caronte_hle_dispatch_svc(
     CaronteHleContext *ctx,

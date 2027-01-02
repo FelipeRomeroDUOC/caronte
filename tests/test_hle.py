@@ -22,6 +22,7 @@ _FS_C = _HLE_DIR / "caronte_fs.c"
 _GSP_C = _HLE_DIR / "caronte_gsp.c"
 _HID_C = _HLE_DIR / "caronte_hid.c"
 _DSP_C = _HLE_DIR / "caronte_dsp.c"
+_MEM_C = _HLE_DIR / "caronte_mem.c"
 
 
 def _build_hle_lib(tmp_path: Path, extra_c: str, lifted_c: str = "") -> ctypes.CDLL:
@@ -35,6 +36,7 @@ def _build_hle_lib(tmp_path: Path, extra_c: str, lifted_c: str = "") -> ctypes.C
         '#include "caronte_gsp.h"\n'
         '#include "caronte_hid.h"\n'
         '#include "caronte_dsp.h"\n'
+        '#include "caronte_mem.h"\n'
         + ("" if not lifted_c else lifted_c + "\n")
         + extra_c
         + "\n",
@@ -43,7 +45,7 @@ def _build_hle_lib(tmp_path: Path, extra_c: str, lifted_c: str = "") -> ctypes.C
     compiler = _find_c_compiler()
     c_flags = ["-fPIC", "-O1", "-std=c11", "-Wall", "-Wextra", "-Werror", f"-I{_HLE_DIR}"]
     objs = []
-    for src in (_HLE_C, _SRV_C, _FS_C, _GSP_C, _HID_C, _DSP_C):
+    for src in (_HLE_C, _SRV_C, _FS_C, _GSP_C, _HID_C, _DSP_C, _MEM_C):
         obj = tmp_path / f"{src.stem}.o"
         comp = subprocess.run(
             [compiler, "-c", *c_flags, "-o", str(obj), str(src)],
@@ -1348,3 +1350,149 @@ uint32_t sem_mask(void) { return g_dsp.semaphore_mask; }
     _call_svc_helper(lib, cpu, mem, mem_base, 0x32)
     assert _read_u32(mem, ipc_off) == 0x001A0040
     assert _read_u32(mem, ipc_off + 4) == 0xF8C007F4
+
+
+def test_mem_control_query_linear_and_shared_blocks(tmp_path: Path) -> None:
+    lib = _build_hle_lib(
+        tmp_path,
+        """
+static CaronteHleContext g_ctx;
+static CaronteMem g_mem;
+void test_init(void) {
+    caronte_hle_init(&g_ctx, NULL);
+    caronte_mem_init(
+        &g_mem,
+        &g_ctx,
+        0x08000000u,
+        0x00010000u,
+        0x14000000u,
+        0x00006000u
+    );
+    caronte_hle_set_active(&g_ctx);
+}
+""",
+    )
+    lib.test_init()
+    mem_base = 0x08000000
+    mem = ctypes.create_string_buffer(b"\xAA" * 0x4000, 0x4000)
+    cpu = _CtypesCpu()
+
+    # 1) ControlMemory COMMIT (heap regular) -> limpia RAM a ceros y QueryMemory reporta PRIVATE/RW
+    cpu.r[0] = 3  # COMMIT
+    cpu.r[1] = 0x08001000
+    cpu.r[2] = 0
+    cpu.r[3] = 0x2000
+    cpu.r[4] = 3  # RW
+    _call_svc_helper(lib, cpu, mem, mem_base, 0x01)
+    assert cpu.r[0] == 0
+    assert cpu.r[1] == 0x08001000
+    assert bytes(mem.raw)[0x1000:0x3000] == b"\x00" * 0x2000
+
+    cpu.r[2] = 0x08001800
+    _call_svc_helper(lib, cpu, mem, mem_base, 0x02)
+    assert (cpu.r[0], cpu.r[1], cpu.r[2], cpu.r[3], cpu.r[4]) == (0, 0x08001000, 0x2000, 3, 5)
+
+    # PROTECT -> cambia permisos a R (1)
+    cpu.r[0] = 6  # PROTECT
+    cpu.r[1] = 0x08001000
+    cpu.r[3] = 0x2000
+    cpu.r[4] = 1  # R
+    _call_svc_helper(lib, cpu, mem, mem_base, 0x01)
+    assert cpu.r[0] == 0
+    cpu.r[2] = 0x08001000
+    _call_svc_helper(lib, cpu, mem, mem_base, 0x02)
+    assert cpu.r[3] == 1 and cpu.r[4] == 5
+
+    # FREE -> vuelve a STATE=FREE (0)
+    cpu.r[0] = 1  # FREE
+    cpu.r[1] = 0x08001000
+    cpu.r[3] = 0x2000
+    cpu.r[4] = 0
+    _call_svc_helper(lib, cpu, mem, mem_base, 0x01)
+    assert cpu.r[0] == 0
+    cpu.r[2] = 0x08001000
+    _call_svc_helper(lib, cpu, mem, mem_base, 0x02)
+    assert cpu.r[0] == 0 and cpu.r[4] == 0
+
+    # 2) COMMIT | LINEAR (0x10003) -> asigna dos bloques contiguos y luego agota el heap lineal
+    cpu.r[0] = 0x10003
+    cpu.r[1] = 0
+    cpu.r[3] = 0x2000
+    cpu.r[4] = 3
+    _call_svc_helper(lib, cpu, mem, mem_base, 0x01)
+    assert cpu.r[0] == 0 and cpu.r[1] == 0x14000000
+
+    cpu.r[0] = 0x10003
+    cpu.r[1] = 0
+    cpu.r[3] = 0x4000
+    cpu.r[4] = 3
+    _call_svc_helper(lib, cpu, mem, mem_base, 0x01)
+    assert cpu.r[0] == 0 and cpu.r[1] == 0x14002000
+
+    cpu.r[2] = 0x14002000
+    _call_svc_helper(lib, cpu, mem, mem_base, 0x02)
+    assert (cpu.r[1], cpu.r[2], cpu.r[4]) == (0x14002000, 0x4000, 7)  # CONTINUOUS
+
+    # Tercer bloque excede los 0x6000 configurados -> 0xC860180A (OUT_OF_MEMORY)
+    cpu.r[0] = 0x10003
+    cpu.r[1] = 0
+    cpu.r[3] = 0x1000
+    cpu.r[4] = 3
+    _call_svc_helper(lib, cpu, mem, mem_base, 0x01)
+    assert cpu.r[0] == 0xC860180A
+
+    # 3) CreateMemoryBlock (0x1E) -> MapMemoryBlock (0x1F) -> QueryMemory(SHARED) -> Unmap (0x20) -> CloseHandle
+    cpu.r[0] = 3  # other_perm = RW
+    cpu.r[1] = 0
+    cpu.r[2] = 0x2000
+    cpu.r[3] = 3  # my_perm = RW
+    _call_svc_helper(lib, cpu, mem, mem_base, 0x1E)
+    assert cpu.r[0] == 0
+    blk_handle = cpu.r[1]
+    assert blk_handle != 0
+
+    cpu.r[0] = blk_handle
+    cpu.r[1] = 0x10000000
+    cpu.r[2] = 3
+    cpu.r[3] = 0x10000000  # DONTCARE
+    _call_svc_helper(lib, cpu, mem, mem_base, 0x1F)
+    assert cpu.r[0] == 0
+
+    cpu.r[2] = 0x10000400
+    _call_svc_helper(lib, cpu, mem, mem_base, 0x02)
+    assert (cpu.r[0], cpu.r[1], cpu.r[2], cpu.r[3], cpu.r[4]) == (0, 0x10000000, 0x2000, 3, 6)  # SHARED
+
+    cpu.r[0] = blk_handle
+    cpu.r[1] = 0x10000000
+    _call_svc_helper(lib, cpu, mem, mem_base, 0x20)
+    assert cpu.r[0] == 0
+
+    cpu.r[2] = 0x10000400
+    _call_svc_helper(lib, cpu, mem, mem_base, 0x02)
+    assert cpu.r[4] == 0  # FREE
+
+    cpu.r[0] = blk_handle
+    _call_svc_helper(lib, cpu, mem, mem_base, 0x23)
+    assert cpu.r[0] == 0
+
+    # 4) Errores honestos: desalineado (0xD8E007F1), permiso W-only (0xD8E007ED), handle cerrado (0xD8E007F7)
+    cpu.r[0] = 3
+    cpu.r[1] = 0x08001004
+    cpu.r[3] = 0x1000
+    cpu.r[4] = 3
+    _call_svc_helper(lib, cpu, mem, mem_base, 0x01)
+    assert cpu.r[0] == 0xD8E007F1
+
+    cpu.r[0] = 3
+    cpu.r[1] = 0x08001000
+    cpu.r[3] = 0x1000
+    cpu.r[4] = 2  # W sin R (inválido en ARM11)
+    _call_svc_helper(lib, cpu, mem, mem_base, 0x01)
+    assert cpu.r[0] == 0xD8E007ED
+
+    cpu.r[0] = blk_handle
+    cpu.r[1] = 0x10000000
+    cpu.r[2] = 3
+    cpu.r[3] = 0x10000000
+    _call_svc_helper(lib, cpu, mem, mem_base, 0x1F)
+    assert cpu.r[0] == 0xD8E007F7

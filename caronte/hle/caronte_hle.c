@@ -155,6 +155,33 @@ uint32_t caronte_hle_create_session(
     return CARONTE_RES_OK;
 }
 
+uint32_t caronte_hle_create_memblock(
+    CaronteHleContext *ctx,
+    uint32_t *out_handle
+) {
+    if (!ctx || !out_handle) {
+        return CARONTE_RES_INVALID_ADDRESS;
+    }
+    CaronteHandleEntry *entry = alloc_handle(ctx, CARONTE_OBJ_MEMBLOCK);
+    if (!entry) {
+        return CARONTE_RES_OUT_OF_HANDLES;
+    }
+    *out_handle = entry->handle;
+    return CARONTE_RES_OK;
+}
+
+int caronte_hle_has_handle(
+    CaronteHleContext *ctx,
+    uint32_t handle,
+    CaronteHandleKind kind
+) {
+    if (!ctx) {
+        return 0;
+    }
+    CaronteHandleEntry *entry = find_handle(ctx, handle);
+    return (entry != NULL && entry->kind == kind) ? 1 : 0;
+}
+
 void caronte_hle_dispatch_svc(
     CaronteHleContext *ctx,
     CaronteCpu *cpu,
@@ -168,6 +195,24 @@ void caronte_hle_dispatch_svc(
     }
 
     switch (imm) {
+    case 0x01u: /* ControlMemory */
+    case 0x02u: /* QueryMemory */
+    case 0x1Eu: /* CreateMemoryBlock */
+    case 0x1Fu: /* MapMemoryBlock */
+    case 0x20u: /* UnmapMemoryBlock */
+        if (ctx->callbacks.on_memory_svc) {
+            void *mem_ctx = ctx->callbacks.mem_user_data
+                ? ctx->callbacks.mem_user_data
+                : ctx->callbacks.user_data;
+            ctx->callbacks.on_memory_svc(mem_ctx, cpu, mem, mem_base, mem_size, imm);
+            return;
+        }
+        if (ctx->callbacks.on_unimplemented_svc) {
+            ctx->callbacks.on_unimplemented_svc(ctx->callbacks.user_data, imm, cpu);
+        }
+        cpu->r[0] = CARONTE_RES_NOT_IMPLEMENTED;
+        return;
+
     case 0x03u: /* ExitProcess */
         ctx->exited = 1u;
         if (ctx->callbacks.on_exit) {
