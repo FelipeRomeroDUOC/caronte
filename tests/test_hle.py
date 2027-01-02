@@ -21,6 +21,7 @@ _SRV_C = _HLE_DIR / "caronte_srv.c"
 _FS_C = _HLE_DIR / "caronte_fs.c"
 _GSP_C = _HLE_DIR / "caronte_gsp.c"
 _HID_C = _HLE_DIR / "caronte_hid.c"
+_DSP_C = _HLE_DIR / "caronte_dsp.c"
 
 
 def _build_hle_lib(tmp_path: Path, extra_c: str, lifted_c: str = "") -> ctypes.CDLL:
@@ -33,6 +34,7 @@ def _build_hle_lib(tmp_path: Path, extra_c: str, lifted_c: str = "") -> ctypes.C
         '#include "caronte_fs.h"\n'
         '#include "caronte_gsp.h"\n'
         '#include "caronte_hid.h"\n'
+        '#include "caronte_dsp.h"\n'
         + ("" if not lifted_c else lifted_c + "\n")
         + extra_c
         + "\n",
@@ -41,7 +43,7 @@ def _build_hle_lib(tmp_path: Path, extra_c: str, lifted_c: str = "") -> ctypes.C
     compiler = _find_c_compiler()
     c_flags = ["-fPIC", "-O1", "-std=c11", "-Wall", "-Wextra", "-Werror", f"-I{_HLE_DIR}"]
     objs = []
-    for src in (_HLE_C, _SRV_C, _FS_C, _GSP_C, _HID_C):
+    for src in (_HLE_C, _SRV_C, _FS_C, _GSP_C, _HID_C, _DSP_C):
         obj = tmp_path / f"{src.stem}.o"
         comp = subprocess.run(
             [compiler, "-c", *c_flags, "-o", str(obj), str(src)],
@@ -1088,3 +1090,261 @@ uint32_t push_input(
 
     # Fuera de rango de RAM -> 0xE0E01BF5
     assert lib.push_input(mem, mem_base, 0x100, 0, 0, 0, 0, 0, 0, 3000) == 0xE0E01BF5
+
+
+def test_dsp_lifecycle_events_pipes_and_errors(tmp_path: Path) -> None:
+    lib = _build_hle_lib(
+        tmp_path,
+        """
+#include <string.h>
+
+static CaronteHleContext g_ctx;
+static CaronteSrv g_srv;
+static CaronteDsp g_dsp;
+static uint32_t g_loaded_size = 0;
+static uint32_t g_unload_calls = 0;
+static uint32_t g_pipe_ch = 99u;
+static uint32_t g_pipe_len = 0;
+static uint8_t g_pipe_buf[32];
+
+static uint32_t on_load(
+    void *user_data,
+    const uint8_t *bytes,
+    uint32_t size,
+    uint16_t prog_mask,
+    uint16_t data_mask
+) {
+    (void)user_data; (void)bytes; (void)prog_mask; (void)data_mask;
+    g_loaded_size = size;
+    return CARONTE_RES_OK;
+}
+
+static void on_unload(void *user_data) {
+    (void)user_data;
+    g_unload_calls++;
+}
+
+static uint32_t on_pipe_write(void *user_data, uint32_t ch, const uint8_t *data, uint32_t size) {
+    (void)user_data;
+    g_pipe_ch = ch;
+    g_pipe_len = size;
+    if (size <= sizeof(g_pipe_buf) && data) {
+        memcpy(g_pipe_buf, data, size);
+    }
+    return CARONTE_RES_OK;
+}
+
+void test_init(void) {
+    CaronteDspCallbacks cb = {0};
+    cb.on_component_load = on_load;
+    cb.on_component_unload = on_unload;
+    cb.on_pipe_write = on_pipe_write;
+    caronte_hle_init(&g_ctx, NULL);
+    caronte_srv_init(&g_srv, &g_ctx);
+    caronte_dsp_init(&g_dsp, &g_ctx, &g_srv, &cb);
+    g_dsp.headphone_inserted = 1u;
+    caronte_hle_set_active(&g_ctx);
+}
+
+uint32_t push_pipe_bytes(uint32_t ch, const uint8_t *data, uint32_t size) {
+    return caronte_dsp_push_pipe(&g_dsp, ch, data, size);
+}
+uint32_t trigger_dsp_irq(uint8_t *mem, uint32_t base, uint32_t size, uint32_t ch) {
+    return caronte_dsp_signal_interrupt(&g_dsp, mem, base, size, ch);
+}
+uint32_t loaded_size(void) { return g_loaded_size; }
+uint32_t unload_calls(void) { return g_unload_calls; }
+uint32_t pipe_ch(void) { return g_pipe_ch; }
+uint32_t pipe_len(void) { return g_pipe_len; }
+uint32_t pipe_byte(uint32_t i) { return g_pipe_buf[i]; }
+uint32_t sem_mask(void) { return g_dsp.semaphore_mask; }
+""",
+    )
+    lib.test_init()
+    lib.push_pipe_bytes.argtypes = [ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32]
+    lib.push_pipe_bytes.restype = ctypes.c_uint32
+    lib.trigger_dsp_irq.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32]
+    lib.trigger_dsp_irq.restype = ctypes.c_uint32
+
+    mem_base = 0x00100000
+    raw = bytearray(0x800)
+    raw[0x40:0x45] = b"srv:\x00"
+    raw[0x80:0x88] = b"DSP_FW!!"
+    raw[0x90:0x96] = b"PING42"
+    mem = ctypes.create_string_buffer(bytes(raw), len(raw))
+
+    cpu = _CtypesCpu()
+    cpu.tls = mem_base + 0x200
+    ipc_off = 0x280
+    recv_off = ipc_off + 0x100
+
+    # ConnectToPort("srv:") -> RegisterClient -> GetServiceHandle("dsp::DSP")
+    cpu.r[1] = mem_base + 0x40
+    _call_svc_helper(lib, cpu, mem, mem_base, 0x2D)
+    srv_handle = cpu.r[1]
+    _write_u32(mem, ipc_off, 0x00010002)
+    cpu.r[0] = srv_handle
+    _call_svc_helper(lib, cpu, mem, mem_base, 0x32)
+    _write_u32(mem, ipc_off, 0x00050100)
+    struct.pack_into("<8sI", mem, ipc_off + 4, b"dsp::DSP", 8)
+    cpu.r[0] = srv_handle
+    _call_svc_helper(lib, cpu, mem, mem_base, 0x32)
+    assert _read_u32(mem, ipc_off + 4) == 0
+    dsp_handle = _read_u32(mem, ipc_off + 12)
+
+    # 1) Ciclo de componente: GetIsDspOccupied (0) -> LoadComponent -> (1) -> UnloadComponent -> (0)
+    _write_u32(mem, ipc_off, 0x00210000)
+    cpu.r[0] = dsp_handle
+    _call_svc_helper(lib, cpu, mem, mem_base, 0x32)
+    assert _read_u32(mem, ipc_off) == 0x00210080
+    assert _read_u32(mem, ipc_off + 8) == 0
+
+    _write_u32(mem, ipc_off, 0x001100C2)
+    _write_u32(mem, ipc_off + 4, 8)
+    _write_u32(mem, ipc_off + 8, 0xFF)
+    _write_u32(mem, ipc_off + 12, 0xFF)
+    _write_u32(mem, ipc_off + 20, mem_base + 0x80)
+    cpu.r[0] = dsp_handle
+    _call_svc_helper(lib, cpu, mem, mem_base, 0x32)
+    assert _read_u32(mem, ipc_off) == 0x00110080
+    assert _read_u32(mem, ipc_off + 4) == 0
+    assert _read_u32(mem, ipc_off + 8) == 1
+    assert lib.loaded_size() == 8
+
+    _write_u32(mem, ipc_off, 0x00210000)
+    cpu.r[0] = dsp_handle
+    _call_svc_helper(lib, cpu, mem, mem_base, 0x32)
+    assert _read_u32(mem, ipc_off + 8) == 1
+
+    _write_u32(mem, ipc_off, 0x001F0000)  # GetHeadphoneStatus
+    cpu.r[0] = dsp_handle
+    _call_svc_helper(lib, cpu, mem, mem_base, 0x32)
+    assert _read_u32(mem, ipc_off) == 0x001F0080
+    assert _read_u32(mem, ipc_off + 8) == 1
+
+    _write_u32(mem, ipc_off, 0x000C0040)  # ConvertProcessAddressFromDspDram(0x100)
+    _write_u32(mem, ipc_off + 4, 0x100)
+    cpu.r[0] = dsp_handle
+    _call_svc_helper(lib, cpu, mem, mem_base, 0x32)
+    assert _read_u32(mem, ipc_off) == 0x000C0080
+    assert _read_u32(mem, ipc_off + 8) == 0x1FF40200
+
+    # 2) Semáforo y eventos reales
+    _write_u32(mem, ipc_off, 0x00160000)  # GetSemaphoreEventHandle
+    cpu.r[0] = dsp_handle
+    _call_svc_helper(lib, cpu, mem, mem_base, 0x32)
+    assert _read_u32(mem, ipc_off) == 0x00160042
+    sem_ev = _read_u32(mem, ipc_off + 12)
+    assert sem_ev != 0
+    cpu.r[0] = sem_ev
+    _call_svc_helper(lib, cpu, mem, mem_base, 0x18)
+    assert cpu.r[0] == 0
+
+    _write_u32(mem, ipc_off, 0x00070040)  # SetSemaphore(0x00F0)
+    _write_u32(mem, ipc_off + 4, 0x00F0)
+    cpu.r[0] = dsp_handle
+    _call_svc_helper(lib, cpu, mem, mem_base, 0x32)
+    _write_u32(mem, ipc_off, 0x00090040)  # ClearSemaphore(0x0030)
+    _write_u32(mem, ipc_off + 4, 0x0030)
+    cpu.r[0] = dsp_handle
+    _call_svc_helper(lib, cpu, mem, mem_base, 0x32)
+    _write_u32(mem, ipc_off, 0x00080000)  # GetSemaphore -> 0x00C0
+    cpu.r[0] = dsp_handle
+    _call_svc_helper(lib, cpu, mem, mem_base, 0x32)
+    assert _read_u32(mem, ipc_off + 8) == 0x00C0
+
+    _write_u32(mem, ipc_off, 0x00170040)  # SetSemaphoreMask(0x1234)
+    _write_u32(mem, ipc_off + 4, 0x1234)
+    cpu.r[0] = dsp_handle
+    _call_svc_helper(lib, cpu, mem, mem_base, 0x32)
+    assert lib.sem_mask() == 0x1234
+
+    # Crear evento de interrupción y registrarlo en canal 2
+    cpu.r[1] = 0
+    _call_svc_helper(lib, cpu, mem, mem_base, 0x17)
+    irq_ev = cpu.r[1]
+    _write_u32(mem, ipc_off, 0x00150082)
+    _write_u32(mem, ipc_off + 4, 2)
+    _write_u32(mem, ipc_off + 8, 2)
+    _write_u32(mem, ipc_off + 16, irq_ev)
+    cpu.r[0] = dsp_handle
+    _call_svc_helper(lib, cpu, mem, mem_base, 0x32)
+    assert _read_u32(mem, ipc_off + 4) == 0
+    assert lib.trigger_dsp_irq(mem, mem_base, len(raw), 2) == 0
+    cpu.r[0] = irq_ev
+    _call_svc_helper(lib, cpu, mem, mem_base, 0x24)
+    assert cpu.r[0] == 0
+
+    # 3) Pipes: WriteProcessPipe + push + GetPipeReadableSize + ReadPipeIfPossible + ReadPipe
+    _write_u32(mem, ipc_off, 0x000D0082)
+    _write_u32(mem, ipc_off + 4, 2)
+    _write_u32(mem, ipc_off + 8, 6)
+    _write_u32(mem, ipc_off + 16, mem_base + 0x90)
+    cpu.r[0] = dsp_handle
+    _call_svc_helper(lib, cpu, mem, mem_base, 0x32)
+    assert _read_u32(mem, ipc_off + 4) == 0
+    assert lib.pipe_ch() == 2 and lib.pipe_len() == 6
+    assert bytes(lib.pipe_byte(i) for i in range(6)) == b"PING42"
+
+    reply_payload = ctypes.create_string_buffer(b"AUDIO_OK", 8)
+    assert lib.push_pipe_bytes(2, reply_payload, 8) == 0
+
+    _write_u32(mem, ipc_off, 0x000F0080)  # GetPipeReadableSize(2)
+    _write_u32(mem, ipc_off + 4, 2)
+    cpu.r[0] = dsp_handle
+    _call_svc_helper(lib, cpu, mem, mem_base, 0x32)
+    assert _read_u32(mem, ipc_off + 8) == 8
+
+    # ReadPipeIfPossible pidiendo 12 bytes (solo hay 8) -> 0 bytes leídos, conserva los 8
+    _write_u32(mem, ipc_off, 0x001000C0)
+    _write_u32(mem, ipc_off + 4, 2)
+    _write_u32(mem, ipc_off + 12, 12)
+    _write_u32(mem, recv_off + 4, mem_base + 0x500)
+    cpu.r[0] = dsp_handle
+    _call_svc_helper(lib, cpu, mem, mem_base, 0x32)
+    assert _read_u32(mem, ipc_off) == 0x00100082
+    assert _read_u32(mem, ipc_off + 4) == 0
+    assert _read_u32(mem, ipc_off + 8) == 0
+
+    # ReadPipe pidiendo 8 bytes -> lee "AUDIO_OK" en 0x00100500
+    _write_u32(mem, ipc_off, 0x000E00C0)
+    _write_u32(mem, ipc_off + 4, 2)
+    _write_u32(mem, ipc_off + 12, 8)
+    _write_u32(mem, recv_off + 4, mem_base + 0x500)
+    cpu.r[0] = dsp_handle
+    _call_svc_helper(lib, cpu, mem, mem_base, 0x32)
+    assert _read_u32(mem, ipc_off) == 0x000E0082
+    assert _read_u32(mem, ipc_off + 4) == 0
+    assert _read_u32(mem, ipc_off + 8) == 8
+    assert bytes(mem.raw)[0x500:0x508] == b"AUDIO_OK"
+
+    # UnloadComponent
+    _write_u32(mem, ipc_off, 0x00120000)
+    cpu.r[0] = dsp_handle
+    _call_svc_helper(lib, cpu, mem, mem_base, 0x32)
+    assert lib.unload_calls() == 1
+    _write_u32(mem, ipc_off, 0x00210000)
+    cpu.r[0] = dsp_handle
+    _call_svc_helper(lib, cpu, mem, mem_base, 0x32)
+    assert _read_u32(mem, ipc_off + 8) == 0
+
+    # 4) Errores honestos: canal inválido (0xD8E007ED), puntero fuera de RAM (0xE0E01BF5), comando desconocido (0xF8C007F4)
+    _write_u32(mem, ipc_off, 0x000F0080)
+    _write_u32(mem, ipc_off + 4, 9)
+    cpu.r[0] = dsp_handle
+    _call_svc_helper(lib, cpu, mem, mem_base, 0x32)
+    assert _read_u32(mem, ipc_off + 4) == 0xD8E007ED
+
+    _write_u32(mem, ipc_off, 0x000D0082)
+    _write_u32(mem, ipc_off + 4, 2)
+    _write_u32(mem, ipc_off + 8, 16)
+    _write_u32(mem, ipc_off + 16, mem_base + 0x7FC)
+    cpu.r[0] = dsp_handle
+    _call_svc_helper(lib, cpu, mem, mem_base, 0x32)
+    assert _read_u32(mem, ipc_off + 4) == 0xE0E01BF5
+
+    _write_u32(mem, ipc_off, 0x001A0042)
+    cpu.r[0] = dsp_handle
+    _call_svc_helper(lib, cpu, mem, mem_base, 0x32)
+    assert _read_u32(mem, ipc_off) == 0x001A0040
+    assert _read_u32(mem, ipc_off + 4) == 0xF8C007F4
