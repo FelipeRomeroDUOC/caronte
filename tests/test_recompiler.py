@@ -286,7 +286,9 @@ def test_recompile_text_with_svc_hooks_links_and_runs_against_hle_runtime(tmp_pa
 
     hle_dir = Path(__file__).resolve().parent.parent / "caronte" / "hle"
     hle_sources = sorted(hle_dir.glob("*.c"))
-    assert len(hle_sources) == 8
+    hle_names = {src.name for src in hle_sources}
+    assert len(hle_sources) >= 9
+    assert {"caronte_hle.c", "caronte_runtime.c", "caronte_pica_cmd.c"} <= hle_names
 
     driver_c = tmp_path / "runtime_driver.c"
     driver_c.write_text(
