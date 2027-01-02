@@ -20,6 +20,7 @@ _HLE_C = _HLE_DIR / "caronte_hle.c"
 _SRV_C = _HLE_DIR / "caronte_srv.c"
 _FS_C = _HLE_DIR / "caronte_fs.c"
 _GSP_C = _HLE_DIR / "caronte_gsp.c"
+_HID_C = _HLE_DIR / "caronte_hid.c"
 
 
 def _build_hle_lib(tmp_path: Path, extra_c: str, lifted_c: str = "") -> ctypes.CDLL:
@@ -31,6 +32,7 @@ def _build_hle_lib(tmp_path: Path, extra_c: str, lifted_c: str = "") -> ctypes.C
         '#include "caronte_srv.h"\n'
         '#include "caronte_fs.h"\n'
         '#include "caronte_gsp.h"\n'
+        '#include "caronte_hid.h"\n'
         + ("" if not lifted_c else lifted_c + "\n")
         + extra_c
         + "\n",
@@ -39,7 +41,7 @@ def _build_hle_lib(tmp_path: Path, extra_c: str, lifted_c: str = "") -> ctypes.C
     compiler = _find_c_compiler()
     c_flags = ["-fPIC", "-O1", "-std=c11", "-Wall", "-Wextra", "-Werror", f"-I{_HLE_DIR}"]
     objs = []
-    for src in (_HLE_C, _SRV_C, _FS_C, _GSP_C):
+    for src in (_HLE_C, _SRV_C, _FS_C, _GSP_C, _HID_C):
         obj = tmp_path / f"{src.stem}.o"
         comp = subprocess.run(
             [compiler, "-c", *c_flags, "-o", str(obj), str(src)],
@@ -957,3 +959,132 @@ void test_init(uint32_t shm_addr) {
     _call_svc_helper(lib, cpu, mem, mem_base, 0x32)
     assert _read_u32(mem, ipc_off) == 0x001F0040
     assert _read_u32(mem, ipc_off + 4) == 0xF8C007F4
+
+
+def test_hid_user_ipc_handles_updates_and_bounds(tmp_path: Path) -> None:
+    lib = _build_hle_lib(
+        tmp_path,
+        """
+static CaronteHleContext g_ctx;
+static CaronteSrv g_srv;
+static CaronteHid g_hid;
+void test_init(uint32_t shm_addr) {
+    caronte_hle_init(&g_ctx, NULL);
+    caronte_srv_init(&g_srv, &g_ctx);
+    caronte_hid_init(&g_hid, &g_ctx, &g_srv, shm_addr);
+    caronte_hle_set_active(&g_ctx);
+}
+uint32_t push_input(
+    uint8_t *mem,
+    uint32_t base,
+    uint32_t size,
+    uint32_t pad,
+    int16_t cx,
+    int16_t cy,
+    uint8_t touch_on,
+    uint16_t tx,
+    uint16_t ty,
+    uint64_t ticks
+) {
+    return caronte_hid_update(&g_hid, mem, base, size, pad, cx, cy, touch_on, tx, ty, ticks);
+}
+""",
+    )
+    mem_base = 0x00100000
+    shm_off = 0x0400
+    raw = bytearray(0x800)
+    raw[0x40:0x45] = b"srv:\x00"
+    mem = ctypes.create_string_buffer(bytes(raw), len(raw))
+    lib.test_init(mem_base + shm_off)
+
+    cpu = _CtypesCpu()
+    cpu.tls = mem_base + 0x200
+    ipc_off = 0x280
+
+    # ConnectToPort("srv:") -> RegisterClient -> GetServiceHandle("hid:USER")
+    cpu.r[1] = mem_base + 0x40
+    _call_svc_helper(lib, cpu, mem, mem_base, 0x2D)
+    srv_handle = cpu.r[1]
+    _write_u32(mem, ipc_off, 0x00010002)
+    cpu.r[0] = srv_handle
+    _call_svc_helper(lib, cpu, mem, mem_base, 0x32)
+    _write_u32(mem, ipc_off, 0x00050100)
+    struct.pack_into("<8sI", mem, ipc_off + 4, b"hid:USER", 8)
+    cpu.r[0] = srv_handle
+    _call_svc_helper(lib, cpu, mem, mem_base, 0x32)
+    assert _read_u32(mem, ipc_off + 4) == 0
+    hid_handle = _read_u32(mem, ipc_off + 12)
+
+    # GetIPCHandles (0x000A0000) -> 0x000A0047, desc 0x14000000, 6 handles únicos
+    _write_u32(mem, ipc_off, 0x000A0000)
+    cpu.r[0] = hid_handle
+    _call_svc_helper(lib, cpu, mem, mem_base, 0x32)
+    assert _read_u32(mem, ipc_off) == 0x000A0047
+    assert _read_u32(mem, ipc_off + 4) == 0
+    assert _read_u32(mem, ipc_off + 8) == 0x14000000
+    handles = [_read_u32(mem, ipc_off + 12 + i * 4) for i in range(6)]
+    assert all(h != 0 for h in handles)
+    assert len(set(handles)) == 6
+    ev_pad0, ev_pad1 = handles[1], handles[2]
+
+    # GetSoundVolume (0x00170000)
+    _write_u32(mem, ipc_off, 0x00170000)
+    cpu.r[0] = hid_handle
+    _call_svc_helper(lib, cpu, mem, mem_base, 0x32)
+    assert _read_u32(mem, ipc_off) == 0x00170080
+    assert _read_u32(mem, ipc_off + 4) == 0
+    assert _read_u32(mem, ipc_off + 8) == 63
+
+    # Comando hid:USER no implementado -> 0xF8C007F4
+    _write_u32(mem, ipc_off, 0x00110000)
+    cpu.r[0] = hid_handle
+    _call_svc_helper(lib, cpu, mem, mem_base, 0x32)
+    assert _read_u32(mem, ipc_off) == 0x00110040
+    assert _read_u32(mem, ipc_off + 4) == 0xF8C007F4
+
+    # Frame 1: pulsar A (1<<0), circle pad (100, -50), tocar (160, 120) en tick 1000
+    lib.push_input.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_int16,
+        ctypes.c_int16,
+        ctypes.c_uint8,
+        ctypes.c_uint16,
+        ctypes.c_uint16,
+        ctypes.c_uint64,
+    ]
+    lib.push_input.restype = ctypes.c_uint32
+    assert lib.push_input(mem, mem_base, len(raw), 1, 100, -50, 1, 160, 120, 1000) == 0
+    expected_pad = 1 | (1 << 28) | (1 << 31)
+    assert _read_u32(mem, shm_off + 0x00) == 1000
+    assert _read_u32(mem, shm_off + 0x10) == 0
+    e0 = shm_off + 0x28
+    assert _read_u32(mem, e0 + 0) == expected_pad
+    assert _read_u32(mem, e0 + 4) == expected_pad
+    assert _read_u32(mem, e0 + 8) == 0
+    cx_u, cy_u = struct.unpack_from("<hh", bytes(mem.raw), e0 + 12)
+    assert (cx_u, cy_u) == (100, -50)
+
+    t0 = shm_off + 0xA8 + 0x20
+    tx_u, ty_u, t_active = struct.unpack_from("<HHI", bytes(mem.raw), t0)
+    assert (tx_u, ty_u, t_active) == (160, 120, 1)
+
+    for ev in (ev_pad0, ev_pad1):
+        cpu.r[0] = ev
+        _call_svc_helper(lib, cpu, mem, mem_base, 0x24)
+        assert cpu.r[0] == 0
+
+    # Frame 2: soltar A y el toque en tick 2000 -> last_index=1, tick_prev=1000, released incluye A
+    assert lib.push_input(mem, mem_base, len(raw), 0, 100, -50, 0, 0, 0, 2000) == 0
+    assert _read_u32(mem, shm_off + 0x00) == 2000
+    assert _read_u32(mem, shm_off + 0x08) == 1000
+    assert _read_u32(mem, shm_off + 0x10) == 1
+    e1 = shm_off + 0x28 + 0x10
+    assert _read_u32(mem, e1 + 8) == 1  # solo A fue soltado
+    t1 = shm_off + 0xA8 + 0x20 + 0x08
+    assert struct.unpack_from("<HHI", bytes(mem.raw), t1) == (0, 0, 0)
+
+    # Fuera de rango de RAM -> 0xE0E01BF5
+    assert lib.push_input(mem, mem_base, 0x100, 0, 0, 0, 0, 0, 0, 3000) == 0xE0E01BF5
