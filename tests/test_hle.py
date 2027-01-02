@@ -18,6 +18,7 @@ from caronte.verifier import CARONTE_C_PREAMBLE, _CtypesCpu, _find_c_compiler
 _HLE_DIR = Path(__file__).resolve().parent.parent / "caronte" / "hle"
 _HLE_C = _HLE_DIR / "caronte_hle.c"
 _SRV_C = _HLE_DIR / "caronte_srv.c"
+_FS_C = _HLE_DIR / "caronte_fs.c"
 
 
 def _build_hle_lib(tmp_path: Path, extra_c: str, lifted_c: str = "") -> ctypes.CDLL:
@@ -27,6 +28,7 @@ def _build_hle_lib(tmp_path: Path, extra_c: str, lifted_c: str = "") -> ctypes.C
         "#include <stddef.h>\n"
         '#include "caronte_hle.h"\n'
         '#include "caronte_srv.h"\n'
+        '#include "caronte_fs.h"\n'
         + ("" if not lifted_c else lifted_c + "\n")
         + extra_c
         + "\n",
@@ -35,7 +37,7 @@ def _build_hle_lib(tmp_path: Path, extra_c: str, lifted_c: str = "") -> ctypes.C
     compiler = _find_c_compiler()
     c_flags = ["-fPIC", "-O1", "-std=c11", "-Wall", "-Wextra", "-Werror", f"-I{_HLE_DIR}"]
     objs = []
-    for src in (_HLE_C, _SRV_C):
+    for src in (_HLE_C, _SRV_C, _FS_C):
         obj = tmp_path / f"{src.stem}.o"
         comp = subprocess.run(
             [compiler, "-c", *c_flags, "-o", str(obj), str(src)],
@@ -473,4 +475,267 @@ const char *last_missing(void) { return g_missing; }
     _call_svc_helper(lib, cpu, mem, mem_base, 0x32)
     assert cpu.r[0] == 0
     assert _read_u32(mem, ipc_off) == 0x000B0040
+    assert _read_u32(mem, ipc_off + 4) == 0xF8C007F4
+
+
+def test_fs_user_full_roundtrip_open_read_write_close_and_errors(tmp_path: Path) -> None:
+    backing_file = tmp_path / "sample.bin"
+    backing_file.write_bytes(b"IVFC_CARONTE_DATA_1234")
+    c_path = str(backing_file).replace("\\", "\\\\").replace('"', '\\"')
+
+    lib = _build_hle_lib(
+        tmp_path,
+        f"""
+#include <stdio.h>
+#include <string.h>
+
+static CaronteHleContext g_ctx;
+static CaronteSrv g_srv;
+static CaronteFs g_fs;
+static uint32_t g_last_archive_id = 0;
+static uint32_t g_close_calls = 0;
+
+static uint32_t disk_open(
+    void *user_data,
+    uint32_t archive_id,
+    uint32_t path_type,
+    const uint8_t *path_bytes,
+    uint32_t path_size,
+    uint32_t open_flags,
+    void **out_file_ctx
+) {{
+    (void)user_data; (void)path_type; (void)open_flags;
+    g_last_archive_id = archive_id;
+    if (path_size >= 6u && memcmp(path_bytes, "/miss", 5u) == 0) {{
+        return CARONTE_RES_FS_NOT_FOUND;
+    }}
+    FILE *fp = fopen("{c_path}", "r+b");
+    if (!fp) {{
+        return CARONTE_RES_FS_NOT_FOUND;
+    }}
+    *out_file_ctx = fp;
+    return CARONTE_RES_OK;
+}}
+
+static uint32_t disk_read(
+    void *user_data,
+    void *file_ctx,
+    uint64_t offset,
+    uint8_t *dst,
+    uint32_t size,
+    uint32_t *out_bytes_read
+) {{
+    (void)user_data;
+    FILE *fp = (FILE *)file_ctx;
+    if (fseek(fp, (long)offset, SEEK_SET) != 0) {{
+        return CARONTE_RES_INVALID_ADDRESS;
+    }}
+    *out_bytes_read = (uint32_t)fread(dst, 1u, size, fp);
+    return CARONTE_RES_OK;
+}}
+
+static uint32_t disk_write(
+    void *user_data,
+    void *file_ctx,
+    uint64_t offset,
+    const uint8_t *src,
+    uint32_t size,
+    uint32_t *out_bytes_written
+) {{
+    (void)user_data;
+    FILE *fp = (FILE *)file_ctx;
+    if (fseek(fp, (long)offset, SEEK_SET) != 0) {{
+        return CARONTE_RES_INVALID_ADDRESS;
+    }}
+    *out_bytes_written = (uint32_t)fwrite(src, 1u, size, fp);
+    fflush(fp);
+    return CARONTE_RES_OK;
+}}
+
+static uint32_t disk_get_size(void *user_data, void *file_ctx, uint64_t *out_size) {{
+    (void)user_data;
+    FILE *fp = (FILE *)file_ctx;
+    if (fseek(fp, 0, SEEK_END) != 0) {{
+        return CARONTE_RES_INVALID_ADDRESS;
+    }}
+    long sz = ftell(fp);
+    if (sz < 0) {{
+        return CARONTE_RES_INVALID_ADDRESS;
+    }}
+    *out_size = (uint64_t)sz;
+    return CARONTE_RES_OK;
+}}
+
+static void disk_close(void *user_data, void *file_ctx) {{
+    (void)user_data;
+    if (file_ctx) {{
+        fclose((FILE *)file_ctx);
+        g_close_calls++;
+    }}
+}}
+
+void test_init(void) {{
+    CaronteFsCallbacks fscb = {{0}};
+    fscb.open = disk_open;
+    fscb.read = disk_read;
+    fscb.write = disk_write;
+    fscb.get_size = disk_get_size;
+    fscb.close = disk_close;
+    caronte_hle_init(&g_ctx, NULL);
+    caronte_srv_init(&g_srv, &g_ctx);
+    caronte_fs_init(&g_fs, &g_ctx, &g_srv, &fscb);
+    caronte_hle_set_active(&g_ctx);
+}}
+uint32_t last_archive_id(void) {{ return g_last_archive_id; }}
+uint32_t close_calls(void) {{ return g_close_calls; }}
+uint32_t sdk_version(void) {{ return g_fs.sdk_version; }}
+""",
+    )
+    lib.test_init()
+
+    mem_base = 0x00100000
+    raw = bytearray(0x600)
+    raw[0x40:0x45] = b"srv:\x00"
+    raw[0x60:0x66] = b"/ok\x00\x00\x00"
+    raw[0x80:0x86] = b"/miss\x00"
+    raw[0x100:0x104] = b"TEST"
+    mem = ctypes.create_string_buffer(bytes(raw), len(raw))
+    cpu = _CtypesCpu()
+    cpu.tls = mem_base + 0x200
+    ipc_off = 0x280
+
+    # ConnectToPort("srv:") -> RegisterClient -> GetServiceHandle("fs:USER")
+    cpu.r[1] = mem_base + 0x40
+    _call_svc_helper(lib, cpu, mem, mem_base, 0x2D)
+    srv_handle = cpu.r[1]
+
+    _write_u32(mem, ipc_off, 0x00010002)
+    cpu.r[0] = srv_handle
+    _call_svc_helper(lib, cpu, mem, mem_base, 0x32)
+
+    _write_u32(mem, ipc_off, 0x00050100)
+    struct.pack_into("<8sI", mem, ipc_off + 4, b"fs:USER\x00", 7)
+    cpu.r[0] = srv_handle
+    _call_svc_helper(lib, cpu, mem, mem_base, 0x32)
+    assert _read_u32(mem, ipc_off + 4) == 0
+    fs_handle = _read_u32(mem, ipc_off + 12)
+
+    # InitializeWithSdkVersion (0x08610042)
+    _write_u32(mem, ipc_off, 0x08610042)
+    _write_u32(mem, ipc_off + 4, 0x0B040000)
+    cpu.r[0] = fs_handle
+    _call_svc_helper(lib, cpu, mem, mem_base, 0x32)
+    assert _read_u32(mem, ipc_off) == 0x08610040
+    assert _read_u32(mem, ipc_off + 4) == 0
+    assert lib.sdk_version() == 0x0B040000
+
+    # OpenArchive (RomFS = 0x00000003)
+    _write_u32(mem, ipc_off, 0x080C00C2)
+    _write_u32(mem, ipc_off + 4, 0x00000003)
+    cpu.r[0] = fs_handle
+    _call_svc_helper(lib, cpu, mem, mem_base, 0x32)
+    assert _read_u32(mem, ipc_off) == 0x080C00C0
+    assert _read_u32(mem, ipc_off + 4) == 0
+    arch_lo = _read_u32(mem, ipc_off + 8)
+    arch_hi = _read_u32(mem, ipc_off + 12)
+
+    # OpenFile (0x080201C2) sobre el archivo real
+    _write_u32(mem, ipc_off, 0x080201C2)
+    _write_u32(mem, ipc_off + 8, arch_lo)
+    _write_u32(mem, ipc_off + 12, arch_hi)
+    _write_u32(mem, ipc_off + 16, 3)  # ASCII
+    _write_u32(mem, ipc_off + 20, 4)
+    _write_u32(mem, ipc_off + 24, 3)  # Read|Write
+    _write_u32(mem, ipc_off + 36, mem_base + 0x60)
+    cpu.r[0] = fs_handle
+    _call_svc_helper(lib, cpu, mem, mem_base, 0x32)
+    assert _read_u32(mem, ipc_off) == 0x08020042
+    assert _read_u32(mem, ipc_off + 4) == 0
+    assert lib.last_archive_id() == 0x00000003
+    file_handle = _read_u32(mem, ipc_off + 12)
+
+    # GetSize (0x08040000)
+    _write_u32(mem, ipc_off, 0x08040000)
+    cpu.r[0] = file_handle
+    _call_svc_helper(lib, cpu, mem, mem_base, 0x32)
+    assert _read_u32(mem, ipc_off) == 0x080400C0
+    assert _read_u32(mem, ipc_off + 4) == 0
+    assert _read_u32(mem, ipc_off + 8) == len(b"IVFC_CARONTE_DATA_1234")
+
+    # Read (0x080200C2) offset=5, size=7 -> "CARONTE" en 0x00100400
+    _write_u32(mem, ipc_off, 0x080200C2)
+    _write_u32(mem, ipc_off + 4, 5)
+    _write_u32(mem, ipc_off + 8, 0)
+    _write_u32(mem, ipc_off + 12, 7)
+    _write_u32(mem, ipc_off + 20, mem_base + 0x400)
+    cpu.r[0] = file_handle
+    _call_svc_helper(lib, cpu, mem, mem_base, 0x32)
+    assert _read_u32(mem, ipc_off) == 0x08020082
+    assert _read_u32(mem, ipc_off + 4) == 0
+    assert _read_u32(mem, ipc_off + 8) == 7
+    assert bytes(mem.raw)[0x400:0x407] == b"CARONTE"
+
+    # Write (0x08030102) offset=18, size=4 -> reemplaza "1234" por "TEST" en disco
+    _write_u32(mem, ipc_off, 0x08030102)
+    _write_u32(mem, ipc_off + 4, 18)
+    _write_u32(mem, ipc_off + 8, 0)
+    _write_u32(mem, ipc_off + 12, 4)
+    _write_u32(mem, ipc_off + 24, mem_base + 0x100)
+    cpu.r[0] = file_handle
+    _call_svc_helper(lib, cpu, mem, mem_base, 0x32)
+    assert _read_u32(mem, ipc_off) == 0x08030082
+    assert _read_u32(mem, ipc_off + 4) == 0
+    assert _read_u32(mem, ipc_off + 8) == 4
+    assert backing_file.read_bytes() == b"IVFC_CARONTE_DATA_TEST"
+
+    # Read fuera de RAM -> 0xE0E01BF5
+    _write_u32(mem, ipc_off, 0x080200C2)
+    _write_u32(mem, ipc_off + 4, 0)
+    _write_u32(mem, ipc_off + 8, 0)
+    _write_u32(mem, ipc_off + 12, 16)
+    _write_u32(mem, ipc_off + 20, mem_base + 0x5FC)
+    cpu.r[0] = file_handle
+    _call_svc_helper(lib, cpu, mem, mem_base, 0x32)
+    assert _read_u32(mem, ipc_off + 4) == 0xE0E01BF5
+
+    # Close (0x08080000) -> llama callback close y libera slot
+    _write_u32(mem, ipc_off, 0x08080000)
+    cpu.r[0] = file_handle
+    _call_svc_helper(lib, cpu, mem, mem_base, 0x32)
+    assert _read_u32(mem, ipc_off) == 0x08080040
+    assert _read_u32(mem, ipc_off + 4) == 0
+    assert lib.close_calls() == 1
+
+    # OpenFileDirectly (0x08030204) sobre ruta inexistente -> 0xC8804478
+    _write_u32(mem, ipc_off, 0x08030204)
+    _write_u32(mem, ipc_off + 8, 0x00000004)  # SaveData
+    _write_u32(mem, ipc_off + 20, 3)
+    _write_u32(mem, ipc_off + 24, 6)
+    _write_u32(mem, ipc_off + 28, 1)
+    _write_u32(mem, ipc_off + 48, mem_base + 0x80)
+    cpu.r[0] = fs_handle
+    _call_svc_helper(lib, cpu, mem, mem_base, 0x32)
+    assert _read_u32(mem, ipc_off) == 0x08030040
+    assert _read_u32(mem, ipc_off + 4) == 0xC8804478
+
+    # CloseArchive (0x080E0080) -> OK y segundo CloseArchive -> 0xD8E007F7
+    _write_u32(mem, ipc_off, 0x080E0080)
+    _write_u32(mem, ipc_off + 4, arch_lo)
+    _write_u32(mem, ipc_off + 8, arch_hi)
+    cpu.r[0] = fs_handle
+    _call_svc_helper(lib, cpu, mem, mem_base, 0x32)
+    assert _read_u32(mem, ipc_off + 4) == 0
+
+    _write_u32(mem, ipc_off, 0x080E0080)
+    _write_u32(mem, ipc_off + 4, arch_lo)
+    _write_u32(mem, ipc_off + 8, arch_hi)
+    cpu.r[0] = fs_handle
+    _call_svc_helper(lib, cpu, mem, mem_base, 0x32)
+    assert _read_u32(mem, ipc_off + 4) == 0xD8E007F7
+
+    # Comando fs:USER desconocido -> 0xF8C007F4
+    _write_u32(mem, ipc_off, 0x087F0000)
+    cpu.r[0] = fs_handle
+    _call_svc_helper(lib, cpu, mem, mem_base, 0x32)
+    assert _read_u32(mem, ipc_off) == 0x087F0040
     assert _read_u32(mem, ipc_off + 4) == 0xF8C007F4
