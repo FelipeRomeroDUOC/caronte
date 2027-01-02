@@ -19,6 +19,7 @@ _HLE_DIR = Path(__file__).resolve().parent.parent / "caronte" / "hle"
 _HLE_C = _HLE_DIR / "caronte_hle.c"
 _SRV_C = _HLE_DIR / "caronte_srv.c"
 _FS_C = _HLE_DIR / "caronte_fs.c"
+_GSP_C = _HLE_DIR / "caronte_gsp.c"
 
 
 def _build_hle_lib(tmp_path: Path, extra_c: str, lifted_c: str = "") -> ctypes.CDLL:
@@ -29,6 +30,7 @@ def _build_hle_lib(tmp_path: Path, extra_c: str, lifted_c: str = "") -> ctypes.C
         '#include "caronte_hle.h"\n'
         '#include "caronte_srv.h"\n'
         '#include "caronte_fs.h"\n'
+        '#include "caronte_gsp.h"\n'
         + ("" if not lifted_c else lifted_c + "\n")
         + extra_c
         + "\n",
@@ -37,7 +39,7 @@ def _build_hle_lib(tmp_path: Path, extra_c: str, lifted_c: str = "") -> ctypes.C
     compiler = _find_c_compiler()
     c_flags = ["-fPIC", "-O1", "-std=c11", "-Wall", "-Wextra", "-Werror", f"-I{_HLE_DIR}"]
     objs = []
-    for src in (_HLE_C, _SRV_C, _FS_C):
+    for src in (_HLE_C, _SRV_C, _FS_C, _GSP_C):
         obj = tmp_path / f"{src.stem}.o"
         comp = subprocess.run(
             [compiler, "-c", *c_flags, "-o", str(obj), str(src)],
@@ -738,4 +740,220 @@ uint32_t sdk_version(void) {{ return g_fs.sdk_version; }}
     cpu.r[0] = fs_handle
     _call_svc_helper(lib, cpu, mem, mem_base, 0x32)
     assert _read_u32(mem, ipc_off) == 0x087F0040
+    assert _read_u32(mem, ipc_off + 4) == 0xF8C007F4
+
+
+def test_gsp_gpu_handshake_gx_queue_and_interrupts(tmp_path: Path) -> None:
+    lib = _build_hle_lib(
+        tmp_path,
+        """
+static CaronteHleContext g_ctx;
+static CaronteSrv g_srv;
+static CaronteGsp g_gsp;
+static uint32_t g_cmd_count = 0;
+static uint8_t g_cmd_ids[8];
+static uint32_t g_cmd_words[8][8];
+static uint8_t g_last_black = 99u;
+
+static uint32_t on_gx(
+    void *user_data,
+    uint8_t cmd_id,
+    const uint32_t words[8],
+    uint8_t *mem,
+    uint32_t mem_base,
+    uint32_t mem_size
+) {
+    (void)user_data; (void)mem; (void)mem_base; (void)mem_size;
+    if (g_cmd_count < 8u) {
+        g_cmd_ids[g_cmd_count] = cmd_id;
+        for (uint32_t i = 0u; i < 8u; i++) {
+            g_cmd_words[g_cmd_count][i] = words[i];
+        }
+    }
+    g_cmd_count++;
+    return CARONTE_RES_OK;
+}
+
+static void on_black(void *user_data, uint8_t force_black) {
+    (void)user_data;
+    g_last_black = force_black;
+}
+
+void test_init(uint32_t shm_addr) {
+    CaronteGspCallbacks cb = {0};
+    cb.on_gx_command = on_gx;
+    cb.on_lcd_force_black = on_black;
+    caronte_hle_init(&g_ctx, NULL);
+    caronte_srv_init(&g_srv, &g_ctx);
+    caronte_gsp_init(&g_gsp, &g_ctx, &g_srv, shm_addr, &cb);
+    caronte_hle_set_active(&g_ctx);
+}
+uint32_t trigger_irq(uint8_t *mem, uint32_t base, uint32_t size, uint32_t irq) {
+    return caronte_gsp_signal_interrupt(&g_gsp, mem, base, size, (CaronteGspInterrupt)irq);
+}
+uint32_t cmd_count(void) { return g_cmd_count; }
+uint32_t cmd_id_at(uint32_t i) { return g_cmd_ids[i]; }
+uint32_t cmd_word_at(uint32_t i, uint32_t w) { return g_cmd_words[i][w]; }
+uint32_t last_black(void) { return g_last_black; }
+""",
+    )
+    mem_base = 0x00100000
+    shm_off = 0x0400
+    raw = bytearray(0x1000)
+    raw[0x40:0x45] = b"srv:\x00"
+    mem = ctypes.create_string_buffer(bytes(raw), len(raw))
+    lib.test_init(mem_base + shm_off)
+
+    cpu = _CtypesCpu()
+    cpu.tls = mem_base + 0x200
+    ipc_off = 0x280
+
+    # ConnectToPort("srv:") -> RegisterClient -> GetServiceHandle("gsp::Gpu")
+    cpu.r[1] = mem_base + 0x40
+    _call_svc_helper(lib, cpu, mem, mem_base, 0x2D)
+    srv_handle = cpu.r[1]
+
+    _write_u32(mem, ipc_off, 0x00010002)
+    cpu.r[0] = srv_handle
+    _call_svc_helper(lib, cpu, mem, mem_base, 0x32)
+
+    _write_u32(mem, ipc_off, 0x00050100)
+    struct.pack_into("<8sI", mem, ipc_off + 4, b"gsp::Gpu", 8)
+    cpu.r[0] = srv_handle
+    _call_svc_helper(lib, cpu, mem, mem_base, 0x32)
+    assert _read_u32(mem, ipc_off + 4) == 0
+    gsp_handle = _read_u32(mem, ipc_off + 12)
+
+    # AcquireRight (0x00160042)
+    _write_u32(mem, ipc_off, 0x00160042)
+    cpu.r[0] = gsp_handle
+    _call_svc_helper(lib, cpu, mem, mem_base, 0x32)
+    assert _read_u32(mem, ipc_off) == 0x00160040
+    assert _read_u32(mem, ipc_off + 4) == 0
+
+    # CreateEvent (ONESHOT) -> RegisterInterruptRelayQueue (0x00130042)
+    cpu.r[1] = 0
+    _call_svc_helper(lib, cpu, mem, mem_base, 0x17)
+    assert cpu.r[0] == 0
+    ev_handle = cpu.r[1]
+
+    _write_u32(mem, ipc_off, 0x00130042)
+    _write_u32(mem, ipc_off + 12, ev_handle)
+    cpu.r[0] = gsp_handle
+    _call_svc_helper(lib, cpu, mem, mem_base, 0x32)
+    assert _read_u32(mem, ipc_off) == 0x00130082
+    assert _read_u32(mem, ipc_off + 4) == 0
+    assert _read_u32(mem, ipc_off + 8) == 0
+    assert _read_u32(mem, ipc_off + 16) != 0
+
+    # SetLcdForceBlack (0x000B0040)
+    _write_u32(mem, ipc_off, 0x000B0040)
+    _write_u32(mem, ipc_off + 4, 1)
+    cpu.r[0] = gsp_handle
+    _call_svc_helper(lib, cpu, mem, mem_base, 0x32)
+    assert _read_u32(mem, ipc_off) == 0x000B0040
+    assert _read_u32(mem, ipc_off + 4) == 0
+    assert lib.last_black() == 1
+
+    # Escribir 3 comandos en la cola GX (shm + 0x800): MemoryFill, ProcessCommandList (stop=1), TextureCopy.
+    q_off = shm_off + 0x800
+    struct.pack_into("<BBBB", mem, q_off, 0, 3, 0, 0)
+    # cmd 0: MemoryFill (0x02)
+    struct.pack_into("<8I", mem, q_off + 0x20, 0x02, 0x14000000, 0xFF0000FF, 0x14001000, 0, 0, 0, 0x201)
+    # cmd 1: ProcessCommandList (0x01) con bit stop (byte2 = 1 -> 0x00010001)
+    struct.pack_into("<8I", mem, q_off + 0x40, 0x00010001, 0x14002000, 0x400, 1, 0, 0, 0, 1)
+    # cmd 2: TextureCopy (0x04) — NO debe ejecutarse en este trigger por el bit stop
+    struct.pack_into("<8I", mem, q_off + 0x60, 0x04, 0, 0, 0, 0, 0, 0, 0)
+
+    _write_u32(mem, ipc_off, 0x000C0000)
+    cpu.r[0] = gsp_handle
+    _call_svc_helper(lib, cpu, mem, mem_base, 0x32)
+    assert _read_u32(mem, ipc_off) == 0x000C0040
+    assert _read_u32(mem, ipc_off + 4) == 0
+    assert lib.cmd_count() == 2
+    assert lib.cmd_id_at(0) == 0x02
+    assert lib.cmd_word_at(0, 1) == 0x14000000
+    assert lib.cmd_word_at(0, 7) == 0x201
+    assert lib.cmd_id_at(1) == 0x01
+    assert lib.cmd_word_at(1, 2) == 0x400
+    # Debe quedar 1 comando pendiente y bandera halted (0x01) activa.
+    q_hdr = bytes(mem.raw)[q_off : q_off + 4]
+    assert q_hdr[0] == 2 and q_hdr[1] == 1 and (q_hdr[2] & 0x01)
+
+    # Interrupciones PDC0 (2) y P3D (5) -> cola compartida + evento real señalizado.
+    lib.trigger_irq.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32]
+    assert lib.trigger_irq(mem, mem_base, len(raw), 2) == 0
+    assert lib.trigger_irq(mem, mem_base, len(raw), 5) == 0
+    irq_bytes = bytes(mem.raw)[shm_off : shm_off + 0x10]
+    assert irq_bytes[1] == 2
+    assert irq_bytes[0x0C] == 2
+    assert irq_bytes[0x0D] == 5
+
+    cpu.r[0] = ev_handle
+    _call_svc_helper(lib, cpu, mem, mem_base, 0x24)
+    assert cpu.r[0] == 0
+
+
+def test_gsp_gpu_honest_errors_without_backend_or_right(tmp_path: Path) -> None:
+    lib = _build_hle_lib(
+        tmp_path,
+        """
+static CaronteHleContext g_ctx;
+static CaronteSrv g_srv;
+static CaronteGsp g_gsp;
+void test_init(uint32_t shm_addr) {
+    caronte_hle_init(&g_ctx, NULL);
+    caronte_srv_init(&g_srv, &g_ctx);
+    caronte_gsp_init(&g_gsp, &g_ctx, &g_srv, shm_addr, NULL);
+    caronte_hle_set_active(&g_ctx);
+}
+""",
+    )
+    mem_base = 0x00100000
+    shm_off = 0x0400
+    raw = bytearray(0x1000)
+    raw[0x40:0x45] = b"srv:\x00"
+    mem = ctypes.create_string_buffer(bytes(raw), len(raw))
+    lib.test_init(mem_base + shm_off)
+
+    cpu = _CtypesCpu()
+    cpu.tls = mem_base + 0x200
+    ipc_off = 0x280
+
+    cpu.r[1] = mem_base + 0x40
+    _call_svc_helper(lib, cpu, mem, mem_base, 0x2D)
+    srv_handle = cpu.r[1]
+    _write_u32(mem, ipc_off, 0x00050100)
+    struct.pack_into("<8sI", mem, ipc_off + 4, b"gsp::Gpu", 8)
+    cpu.r[0] = srv_handle
+    _call_svc_helper(lib, cpu, mem, mem_base, 0x32)
+    gsp_handle = _read_u32(mem, ipc_off + 12)
+
+    # Sin AcquireRight, ProcessCommandList debe fallar con 0xD8202A06 y status error (0x80).
+    q_off = shm_off + 0x800
+    struct.pack_into("<BBBB", mem, q_off, 0, 1, 0, 0)
+    struct.pack_into("<8I", mem, q_off + 0x20, 0x01, 0x14002000, 0x100, 0, 0, 0, 0, 0)
+    _write_u32(mem, ipc_off, 0x000C0000)
+    cpu.r[0] = gsp_handle
+    _call_svc_helper(lib, cpu, mem, mem_base, 0x32)
+    assert bytes(mem.raw)[q_off + 2] & 0x80
+    assert _read_u32(mem, q_off + 4) == 0xD8202A06
+
+    # Con AcquireRight pero sin callback on_gx_command -> error 0xF8C007F4.
+    _write_u32(mem, ipc_off, 0x00160042)
+    cpu.r[0] = gsp_handle
+    _call_svc_helper(lib, cpu, mem, mem_base, 0x32)
+
+    struct.pack_into("<BBBB", mem, q_off, 0, 1, 0, 0)
+    _write_u32(mem, ipc_off, 0x000C0000)
+    cpu.r[0] = gsp_handle
+    _call_svc_helper(lib, cpu, mem, mem_base, 0x32)
+    assert bytes(mem.raw)[q_off + 2] & 0x80
+    assert _read_u32(mem, q_off + 4) == 0xF8C007F4
+
+    # Comando gsp::Gpu desconocido -> 0xF8C007F4.
+    _write_u32(mem, ipc_off, 0x001F0082)
+    cpu.r[0] = gsp_handle
+    _call_svc_helper(lib, cpu, mem, mem_base, 0x32)
+    assert _read_u32(mem, ipc_off) == 0x001F0040
     assert _read_u32(mem, ipc_off + 4) == 0xF8C007F4
