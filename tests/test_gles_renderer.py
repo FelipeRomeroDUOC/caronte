@@ -15,7 +15,7 @@ import subprocess
 
 from caronte.pica_glsl import translate_vertex_shader_to_glsl
 from caronte.pica_shader import parse_dvlb
-from caronte.verifier import _find_c_compiler
+from caronte.verifier import _CtypesCpu, _find_c_compiler
 
 _ROOT = Path(__file__).resolve().parent.parent
 _HLE_DIR = _ROOT / "caronte" / "hle"
@@ -43,10 +43,13 @@ _EGL_HARNESS_C = r"""
 static EGLDisplay g_dpy = EGL_NO_DISPLAY;
 static EGLContext g_ctx = EGL_NO_CONTEXT;
 static EGLSurface g_surf = EGL_NO_SURFACE;
+static CaronteHleContext g_hle;
+static CaronteSrv g_srv;
+static CaronteGsp g_gsp;
 static CaronteGles g_gles;
 static CarontePica g_pica;
 
-int harness_init(uint32_t width, uint32_t height) {
+static int harness_init_egl(uint32_t width, uint32_t height) {
     PFNEGLGETPLATFORMDISPLAYEXTPROC get_platform_dpy =
         (PFNEGLGETPLATFORMDISPLAYEXTPROC)eglGetProcAddress("eglGetPlatformDisplayEXT");
     if (get_platform_dpy) {
@@ -91,13 +94,34 @@ int harness_init(uint32_t width, uint32_t height) {
     if (!eglMakeCurrent(g_dpy, g_surf, g_surf, g_ctx)) {
         return 0;
     }
+    return caronte_gles_init(&g_gles, width, height);
+}
 
-    if (!caronte_gles_init(&g_gles, width, height)) {
+int harness_init(uint32_t width, uint32_t height) {
+    if (!harness_init_egl(width, height)) {
         return 0;
     }
     CarontePicaCallbacks cbs = {0};
     caronte_gles_bind_pica(&g_gles, &cbs);
     return caronte_pica_init(&g_pica, NULL, &cbs);
+}
+
+int harness_init_with_gsp(uint32_t width, uint32_t height, uint32_t shm_addr) {
+    if (!harness_init_egl(width, height)) {
+        return 0;
+    }
+    caronte_hle_init(&g_hle, NULL);
+    caronte_hle_set_active(&g_hle);
+    caronte_srv_init(&g_srv, &g_hle);
+    CaronteGspCallbacks gsp_cbs = {0};
+    gsp_cbs.user_data = &g_pica;
+    gsp_cbs.on_gx_command = caronte_pica_on_gx_command;
+    if (!caronte_gsp_init(&g_gsp, &g_hle, &g_srv, shm_addr, &gsp_cbs)) {
+        return 0;
+    }
+    CarontePicaCallbacks pica_cbs = {0};
+    caronte_gles_bind_pica(&g_gles, &pica_cbs);
+    return caronte_pica_init(&g_pica, &g_gsp, &pica_cbs);
 }
 
 void harness_shutdown(void) {
@@ -149,8 +173,44 @@ int harness_read_pixels(uint8_t *out, uint32_t out_size) {
     return caronte_gles_read_pixels(&g_gles, out, out_size);
 }
 
+void harness_set_screen_addrs(uint32_t top_addr, uint32_t bottom_addr) {
+    caronte_gles_set_screen_addrs(&g_gles, top_addr, bottom_addr);
+}
+
+int harness_read_screen_pixels(uint32_t screen_id, uint8_t *out, uint32_t out_size) {
+    return caronte_gles_read_screen_pixels(&g_gles, (CaronteScreenId)screen_id, out, out_size);
+}
+
+int harness_present_dual_to_buffer(uint32_t dst_w, uint32_t dst_h, uint8_t *out, uint32_t out_size) {
+    if (!out || out_size < dst_w * dst_h * 4u) {
+        return 0;
+    }
+    GLuint fbo = 0u;
+    GLuint tex = 0u;
+    glGenFramebuffers(1, &fbo);
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, (GLsizei)dst_w, (GLsizei)dst_h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+    int ok = 0;
+    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE) {
+        ok = caronte_gles_present_dual_screen(&g_gles, fbo, dst_w, dst_h);
+        if (ok) {
+            glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+            glPixelStorei(GL_PACK_ALIGNMENT, 1);
+            glReadPixels(0, 0, (GLsizei)dst_w, (GLsizei)dst_h, GL_RGBA, GL_UNSIGNED_BYTE, out);
+        }
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, g_gles.fbo);
+    glDeleteTextures(1, &tex);
+    glDeleteFramebuffers(1, &fbo);
+    return ok;
+}
+
 uint32_t harness_draws_executed(void) { return g_gles.draws_executed; }
 uint32_t harness_dropped_draws(void) { return g_gles.dropped_draws; }
+uint32_t harness_display_transfers(void) { return g_gles.display_transfers; }
 const char *harness_last_error(void) { return g_gles.last_error; }
 """
 
@@ -299,6 +359,8 @@ def _build_gles_harness(tmp_path: Path) -> ctypes.CDLL:
     lib = ctypes.CDLL(str(so_path))
     lib.harness_init.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
     lib.harness_init.restype = ctypes.c_int
+    lib.harness_init_with_gsp.argtypes = [ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32]
+    lib.harness_init_with_gsp.restype = ctypes.c_int
     lib.harness_register_program.argtypes = [
         ctypes.c_uint64,
         ctypes.c_uint32,
@@ -319,9 +381,27 @@ def _build_gles_harness(tmp_path: Path) -> ctypes.CDLL:
     lib.harness_process_cmds.restype = ctypes.c_uint32
     lib.harness_read_pixels.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
     lib.harness_read_pixels.restype = ctypes.c_int
+    lib.harness_set_screen_addrs.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
+    lib.harness_read_screen_pixels.argtypes = [ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32]
+    lib.harness_read_screen_pixels.restype = ctypes.c_int
+    lib.harness_present_dual_to_buffer.argtypes = [
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+    ]
+    lib.harness_present_dual_to_buffer.restype = ctypes.c_int
     lib.harness_draws_executed.restype = ctypes.c_uint32
     lib.harness_dropped_draws.restype = ctypes.c_uint32
+    lib.harness_display_transfers.restype = ctypes.c_uint32
     lib.harness_last_error.restype = ctypes.c_char_p
+    lib.caronte_svc.argtypes = [
+        ctypes.POINTER(_CtypesCpu),
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+    ]
     return lib
 
 
@@ -786,4 +866,403 @@ def test_gles_multistage_tev_modulate_and_add_constant(tmp_path: Path) -> None:
         assert right[0] == 0 and abs(right[1] - 64) <= 2 and abs(right[2] - 128) <= 2 and right[3] == 255
     finally:
         lib.harness_shutdown()
+
+
+def _make_etc1_block(
+    *,
+    diff: int,
+    flip: int,
+    table1: int,
+    table2: int,
+    c1: tuple[int, int, int],
+    c2: tuple[int, int, int],
+    pixel_mods: list[tuple[int, int]],
+) -> bytes:
+    """Construye un bloque ETC1 de 8 bytes en orden little-endian PICA200."""
+    if diff:
+        r1, g1, b1 = c1
+        dr, dg, db = c2
+        high = (
+            ((r1 & 0x1F) << 27)
+            | ((dr & 0x7) << 24)
+            | ((g1 & 0x1F) << 19)
+            | ((dg & 0x7) << 16)
+            | ((b1 & 0x1F) << 11)
+            | ((db & 0x7) << 8)
+            | ((table1 & 0x7) << 5)
+            | ((table2 & 0x7) << 2)
+            | (1 << 1)
+            | (flip & 1)
+        )
+    else:
+        r1, g1, b1 = c1
+        r2, g2, b2 = c2
+        high = (
+            ((r1 & 0xF) << 28)
+            | ((r2 & 0xF) << 24)
+            | ((g1 & 0xF) << 20)
+            | ((g2 & 0xF) << 16)
+            | ((b1 & 0xF) << 12)
+            | ((b2 & 0xF) << 8)
+            | ((table1 & 0x7) << 5)
+            | ((table2 & 0x7) << 2)
+            | (flip & 1)
+        )
+    low = 0
+    for idx, (lsb, msb) in enumerate(pixel_mods):
+        low |= ((lsb & 1) << idx) | ((msb & 1) << (idx + 16))
+    return struct.pack("<II", low, high)
+
+
+def test_pica_tex_etc1_and_etc1a4_decoding_and_bounds(tmp_path: Path) -> None:
+    lib = _build_gles_harness(tmp_path)
+    lib.caronte_pica_tex_decode_rgba8.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+    ]
+    lib.caronte_pica_tex_decode_rgba8.restype = ctypes.c_int
+
+    mods_table = [(2, 8), (5, 17), (9, 29), (13, 42), (18, 60), (24, 80), (33, 106), (47, 183)]
+
+    # Bloque 0 (0,0): modo individual, flip=0 (2x4), table1=0 {2,8}, table2=1 {5,17}.
+    pmods_0 = [(i & 1, (i >> 1) & 1) for i in range(16)]
+    b0 = _make_etc1_block(
+        diff=0, flip=0, table1=0, table2=1, c1=(10, 4, 2), c2=(3, 12, 8), pixel_mods=pmods_0
+    )
+    # Bloque 1 (4,0): modo diferencial, flip=1 (4x2), deltas con signo (-2, +3, -4).
+    pmods_1 = [((i + 1) & 1, (i >> 2) & 1) for i in range(16)]
+    b1 = _make_etc1_block(
+        diff=1, flip=1, table1=2, table2=3, c1=(20, 10, 15), c2=(-2, 3, -4), pixel_mods=pmods_1
+    )
+    # Bloques 2 (0,4) y 3 (4,4): colores base planos con modificador +2.
+    pmods_zero = [(0, 0)] * 16
+    b2 = _make_etc1_block(
+        diff=0, flip=0, table1=0, table2=0, c1=(15, 0, 0), c2=(0, 15, 0), pixel_mods=pmods_zero
+    )
+    b3 = _make_etc1_block(
+        diff=0, flip=1, table1=0, table2=0, c1=(0, 0, 15), c2=(15, 15, 0), pixel_mods=pmods_zero
+    )
+
+    etc1_src = b0 + b1 + b2 + b3
+    assert len(etc1_src) == 32
+    dst = ctypes.create_string_buffer(8 * 8 * 4)
+    assert lib.caronte_pica_tex_decode_rgba8(etc1_src, len(etc1_src), 12, 8, 8, dst, len(dst)) == 1
+    out = dst.raw
+
+    def clamp(v: int) -> int:
+        return max(0, min(255, v))
+
+    # Verificar bloque 0 (individual, flip=0): bx=0,by=0 -> sub0, lsb=0, msb=0 (+2); bx=2,by=1 -> idx=9, sub1, lsb=1, msb=0 (+17).
+    assert _pixel_at(out, 8, 0, 0) == (clamp(0xAA + 2), clamp(0x44 + 2), clamp(0x22 + 2), 255)
+    assert _pixel_at(out, 8, 2, 1) == (clamp(0x33 + 17), clamp(0xCC + 17), clamp(0x88 + 17), 255)
+    # Verificar bloque 1 (diferencial, flip=1): sub1 (by>=2) tiene (18, 13, 11) en 5 bits -> (148, 107, 90), bx=1,by=3 -> idx=7 -> lsb=0, msb=1 (-13).
+    r2_8 = (18 << 3) | (18 >> 2)
+    g2_8 = (13 << 3) | (13 >> 2)
+    b2_8 = (11 << 3) | (11 >> 2)
+    d_sub1 = -mods_table[3][0]
+    assert _pixel_at(out, 8, 4 + 1, 0 + 3) == (
+        clamp(r2_8 + d_sub1),
+        clamp(g2_8 + d_sub1),
+        clamp(b2_8 + d_sub1),
+        255,
+    )
+    # Verificar colocación Z-order de bloques 2 (0,4) y 3 (4,4).
+    assert _pixel_at(out, 8, 0, 4) == (255, 2, 2, 255)
+    assert _pixel_at(out, 8, 4, 4) == (2, 2, 255, 255)
+    assert _pixel_at(out, 8, 4, 6) == (255, 255, 2, 255)
+
+    # ETC1A4: anteponer 8 bytes de alfa de 4 bits por bloque (a4 = pixel_idx).
+    alpha_u64 = 0
+    for idx in range(16):
+        alpha_u64 |= (idx & 0xF) << (idx * 4)
+    alpha_bytes = struct.pack("<Q", alpha_u64)
+    etc1a4_src = alpha_bytes + b0 + alpha_bytes + b1 + alpha_bytes + b2 + alpha_bytes + b3
+    assert len(etc1a4_src) == 64
+    dst_a4 = ctypes.create_string_buffer(8 * 8 * 4)
+    assert lib.caronte_pica_tex_decode_rgba8(etc1a4_src, len(etc1a4_src), 13, 8, 8, dst_a4, len(dst_a4)) == 1
+    out_a4 = dst_a4.raw
+    for by in range(4):
+        for bx in range(4):
+            idx = bx * 4 + by
+            exp_a = (idx << 4) | idx
+            assert _pixel_at(out_a4, 8, bx, by)[3] == exp_a
+            assert _pixel_at(out_a4, 8, 4 + bx, 4 + by)[3] == exp_a
+
+    # Buffers truncados deben devolver 0 honestamente.
+    assert lib.caronte_pica_tex_decode_rgba8(etc1_src[:16], 16, 12, 8, 8, dst, len(dst)) == 0
+    assert lib.caronte_pica_tex_decode_rgba8(etc1a4_src[:32], 32, 13, 8, 8, dst_a4, len(dst_a4)) == 0
+
+
+def _quad_verts(z: float, r: float, g: float, b: float, a: float) -> bytes:
+    pts = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)]
+    vals: list[float] = []
+    for x, y in pts:
+        vals.extend([x, y, z, 1.0, r, g, b, a])
+    return struct.pack(f"<{len(vals)}f", *vals)
+
+
+def test_gles_depth_test_and_alpha_test_discard(tmp_path: Path) -> None:
+    lib = _build_gles_harness(tmp_path)
+    width, height = 32, 32
+    assert lib.harness_init(width, height) == 1
+    try:
+        vs_src = (
+            b"#version 300 es\n"
+            b"precision highp float;\n"
+            b"in vec4 v0;\n"
+            b"in vec4 v1;\n"
+            b"out vec4 out_color;\n"
+            b"void main() { gl_Position = v0; out_color = v1; }\n"
+        )
+        assert lib.harness_register_program(0, 0, vs_src, None) == 1
+        lib.harness_clear(0.0, 0.0, 0.0, 1.0)
+
+        base = 0x14000000
+        mem = ctypes.create_string_buffer(0x1000)
+        # 4 quads de 6 vértices * 32 bytes = 192 bytes (0xC0) cada uno.
+        q_red = _quad_verts(-0.5, 1.0, 0.0, 0.0, 1.0)    # offset 0x000
+        q_blue = _quad_verts(0.5, 0.0, 0.0, 1.0, 1.0)    # offset 0x100 (más lejos -> rechazado)
+        q_green = _quad_verts(-0.8, 0.0, 1.0, 0.0, 0.25) # offset 0x200 (más cerca pero alfa=64 -> discard)
+        q_yellow = _quad_verts(-0.6, 1.0, 1.0, 0.0, 1.0) # offset 0x300 (pasa depth vs -0.5 y pasa alpha)
+        mem[0x000 : 0x000 + len(q_red)] = q_red
+        mem[0x100 : 0x100 + len(q_blue)] = q_blue
+        mem[0x200 : 0x200 + len(q_green)] = q_green
+        mem[0x300 : 0x300 + len(q_yellow)] = q_yellow
+
+        # DEPTH_COLOR_MASK: depth_test=1, func=LESS(4), rgba_mask=0xF, depth_write=1 -> 0x1F41
+        dcm_less = (1 << 12) | (0xF << 8) | (4 << 4) | 1
+        # ALPHA_TEST: enable=1, func=GREATER(6), ref=128 -> 0x8061
+        alpha_gt_128 = (128 << 8) | (6 << 4) | 1
+
+        def draw_at(off: int) -> bytes:
+            return b"".join(
+                [
+                    _pica_packet(0x203, [off, 0x00000010, (2 << 28) | (32 << 16)], consecutive=True),
+                    _pica_packet(0x228, [6]),
+                    _pica_packet(0x22A, [0]),
+                    _pica_packet(0x22E, [1]),
+                ]
+            )
+
+        # Paso 1: rojo (-0.5) + azul (+0.5) + verde (-0.8, alfa=64 descartado) -> debe quedar rojo.
+        cmds1 = b"".join(
+            [
+                _pica_packet(0x107, [dcm_less]),
+                _pica_packet(0x104, [alpha_gt_128]),
+                _pica_packet(0x200, [base >> 3]),
+                _pica_packet(0x201, [0x000000FF]),
+                _pica_packet(0x202, [0x10000000]),
+                draw_at(0x000),
+                draw_at(0x100),
+                draw_at(0x200),
+                _pica_packet(0x010, [1]),
+            ]
+        )
+        mem[0x600 : 0x600 + len(cmds1)] = cmds1
+        assert lib.harness_process_cmds(mem, base, len(mem), base + 0x600, len(cmds1)) == 0
+        px = ctypes.create_string_buffer(width * height * 4)
+        assert lib.harness_read_pixels(px, len(px)) == 1
+        assert _pixel_at(px.raw, width, 16, 16) == (255, 0, 0, 255)
+
+        # Paso 2: amarillo (-0.6, alfa=255) confirma que el verde descartado NO escribió -0.8 en depth.
+        cmds2 = draw_at(0x300) + _pica_packet(0x010, [1])
+        mem[0x800 : 0x800 + len(cmds2)] = cmds2
+        assert lib.harness_process_cmds(mem, base, len(mem), base + 0x800, len(cmds2)) == 0
+        assert lib.harness_read_pixels(px, len(px)) == 1
+        assert _pixel_at(px.raw, width, 16, 16) == (255, 255, 0, 255)
+    finally:
+        lib.harness_shutdown()
+
+
+def test_gles_alpha_blending_src_alpha(tmp_path: Path) -> None:
+    lib = _build_gles_harness(tmp_path)
+    width, height = 32, 32
+    assert lib.harness_init(width, height) == 1
+    try:
+        vs_src = (
+            b"#version 300 es\n"
+            b"precision highp float;\n"
+            b"in vec4 v0;\n"
+            b"in vec4 v1;\n"
+            b"out vec4 out_color;\n"
+            b"void main() { gl_Position = v0; out_color = v1; }\n"
+        )
+        assert lib.harness_register_program(0, 0, vs_src, None) == 1
+        lib.harness_clear(1.0, 0.0, 0.0, 1.0)  # Fondo rojo (255, 0, 0, 255)
+
+        base = 0x14000000
+        mem = ctypes.create_string_buffer(0x800)
+        q_blue = _quad_verts(0.0, 0.0, 0.0, 1.0, 0.5)
+        mem[0x000 : len(q_blue)] = q_blue
+
+        # BLEND_FUNC: eq_rgb=Add(0), eq_a=Add(0), src_rgb=SRC_ALPHA(6), dst_rgb=ONE_MINUS_SRC_ALPHA(7),
+        # src_a=ONE(1), dst_a=ONE_MINUS_SRC_ALPHA(7).
+        blend_func = (7 << 28) | (1 << 24) | (7 << 20) | (6 << 16)
+        cmds = b"".join(
+            [
+                _pica_packet(0x100, [1 << 8]),  # blend_enable = 1
+                _pica_packet(0x101, [blend_func]),
+                _pica_packet(0x200, [base >> 3]),
+                _pica_packet(0x201, [0x000000FF]),
+                _pica_packet(0x202, [0x10000000]),
+                _pica_packet(0x203, [0, 0x00000010, (2 << 28) | (32 << 16)], consecutive=True),
+                _pica_packet(0x228, [6]),
+                _pica_packet(0x22A, [0]),
+                _pica_packet(0x22E, [1]),
+                _pica_packet(0x010, [1]),
+            ]
+        )
+        mem[0x200 : 0x200 + len(cmds)] = cmds
+
+        assert lib.harness_process_cmds(mem, base, len(mem), base + 0x200, len(cmds)) == 0
+        px = ctypes.create_string_buffer(width * height * 4)
+        assert lib.harness_read_pixels(px, len(px)) == 1
+        got = _pixel_at(px.raw, width, 16, 16)
+        assert abs(got[0] - 128) <= 2 and got[1] == 0 and abs(got[2] - 128) <= 2 and got[3] == 255
+    finally:
+        lib.harness_shutdown()
+
+
+def test_gles_display_transfer_fbo_ram_ppf_and_bounds(tmp_path: Path) -> None:
+    lib = _build_gles_harness(tmp_path)
+    base = 0x10000000
+    shm_addr = base + 0x1000
+    vbo_addr = base + 0x2000
+    cmd_addr = base + 0x2400
+    ram_img_addr = base + 0x2800
+    colorbuf_addr = base + 0x180000
+    top_addr = base + 0x200000
+    bottom_addr = base + 0x280000
+    mem = ctypes.create_string_buffer(0x4000)
+
+    assert lib.harness_init_with_gsp(32, 32, shm_addr) == 1
+    try:
+        lib.harness_set_screen_addrs(top_addr, bottom_addr)
+        vs_src = (
+            b"#version 300 es\n"
+            b"precision highp float;\n"
+            b"in vec4 v0;\n"
+            b"in vec4 v1;\n"
+            b"out vec4 out_color;\n"
+            b"void main() { gl_Position = v0; out_color = v1; }\n"
+        )
+        assert lib.harness_register_program(0, 0, vs_src, None) == 1
+        lib.harness_clear(0.0, 0.0, 0.0, 1.0)
+
+        cpu = _CtypesCpu()
+        cpu.tls = base
+        ipc_off = 0x80
+
+        def svc(imm: int) -> None:
+            lib.caronte_svc(ctypes.byref(cpu), mem, base, len(mem), imm)
+
+        # Conectar a srv: -> gsp::Gpu -> AcquireRight -> RegisterInterruptRelayQueue.
+        struct.pack_into("<5s", mem, 0x40, b"srv:\x00")
+        cpu.r[1] = base + 0x40
+        svc(0x2D)
+        srv_handle = cpu.r[1]
+        struct.pack_into("<I", mem, ipc_off, 0x00010002)
+        cpu.r[0] = srv_handle
+        svc(0x32)
+        struct.pack_into("<I8sII", mem, ipc_off, 0x00050100, b"gsp::Gpu", 8, 0)
+        cpu.r[0] = srv_handle
+        svc(0x32)
+        gsp_handle = struct.unpack_from("<4I", mem, ipc_off)[3]
+
+        cpu.r[1] = 0
+        svc(0x17)  # CreateEvent
+        irq_event = cpu.r[1]
+        struct.pack_into("<I", mem, ipc_off, 0x00160000)  # AcquireRight
+        cpu.r[0] = gsp_handle
+        svc(0x32)
+        struct.pack_into("<4I", mem, ipc_off, 0x00130042, 0, 0, irq_event)
+        cpu.r[0] = gsp_handle
+        svc(0x32)
+
+        # 1) Quad rojo en FBO + DisplayTransfer (0x03) del FBO hacia pantalla superior.
+        q_red = _quad_verts(0.0, 1.0, 0.0, 0.0, 1.0)
+        mem[vbo_addr - base : vbo_addr - base + len(q_red)] = q_red
+        pica_cmds = b"".join(
+            [
+                _pica_packet(0x11C, [colorbuf_addr >> 3]),  # COLORBUFFER_LOC
+                _pica_packet(0x200, [vbo_addr >> 3]),
+                _pica_packet(0x201, [0x000000FF]),
+                _pica_packet(0x202, [0x10000000]),
+                _pica_packet(0x203, [0, 0x00000010, (2 << 28) | (32 << 16)], consecutive=True),
+                _pica_packet(0x228, [6]),
+                _pica_packet(0x22A, [0]),
+                _pica_packet(0x22E, [1]),
+                _pica_packet(0x010, [1]),
+            ]
+        )
+        mem[cmd_addr - base : cmd_addr - base + len(pica_cmds)] = pica_cmds
+
+        # 2) Imagen 16x8 lineal RGB8 (BGR) azul puro en RAM -> DisplayTransfer hacia pantalla inferior.
+        blue_bgr = b"\xFF\x00\x00" * (16 * 8)
+        mem[ram_img_addr - base : ram_img_addr - base + len(blue_bgr)] = blue_bgr
+
+        q_off = (shm_addr - base) + 0x800
+        struct.pack_into("<BB", mem, q_off, 0, 3)
+        # GX 0: ProcessCommandList (0x01)
+        struct.pack_into("<8I", mem, q_off + 0x20, 0x01, cmd_addr, len(pica_cmds), 0, 0, 0, 0, 0)
+        # GX 1: DisplayTransfer (0x03) desde FBO hacia top_addr
+        struct.pack_into(
+            "<8I", mem, q_off + 0x40, 0x03, colorbuf_addr, top_addr, (32 << 16) | 32, (32 << 16) | 32, 0, 0, 0
+        )
+        # GX 2: DisplayTransfer (0x03) desde RAM (RGB8 lineal = 1<<8) hacia bottom_addr
+        struct.pack_into(
+            "<8I", mem, q_off + 0x60, 0x03, ram_img_addr, bottom_addr, (8 << 16) | 16, (8 << 16) | 16, 1 << 8, 0, 0
+        )
+
+        struct.pack_into("<I", mem, ipc_off, 0x000C0000)  # TriggerCmdReqQueue
+        cpu.r[0] = gsp_handle
+        svc(0x32)
+        assert (mem.raw[q_off + 2] & 0x80) == 0
+        assert lib.harness_display_transfers() == 2
+
+        top_px = ctypes.create_string_buffer(32 * 32 * 4)
+        bot_px = ctypes.create_string_buffer(16 * 8 * 4)
+        assert lib.harness_read_screen_pixels(0, top_px, len(top_px)) == 1
+        assert lib.harness_read_screen_pixels(1, bot_px, len(bot_px)) == 1
+        assert _pixel_at(top_px.raw, 32, 16, 16) == (255, 0, 0, 255)
+        assert _pixel_at(bot_px.raw, 16, 8, 4) == (0, 0, 255, 255)
+
+        # Interrupciones GSP esperadas: P3D(5), PPF(4), PPF(4).
+        irq_off = shm_addr - base
+        assert mem.raw[irq_off + 1] == 3
+        assert list(mem.raw[irq_off + 0x0C : irq_off + 0x0C + 3]) == [5, 4, 4]
+
+        # 3) Compositor de doble pantalla sobre lienzo 400x480:
+        #    arriba (y=360) rojo a todo lo ancho; abajo (y=120) azul en [40..360) y negro en bordes.
+        dual_px = ctypes.create_string_buffer(400 * 480 * 4)
+        assert lib.harness_present_dual_to_buffer(400, 480, dual_px, len(dual_px)) == 1
+        dual = dual_px.raw
+        assert _pixel_at(dual, 400, 10, 360) == (255, 0, 0, 255)
+        assert _pixel_at(dual, 400, 200, 360) == (255, 0, 0, 255)
+        assert _pixel_at(dual, 400, 390, 360) == (255, 0, 0, 255)
+        assert _pixel_at(dual, 400, 200, 120) == (0, 0, 255, 255)
+        assert _pixel_at(dual, 400, 50, 120) == (0, 0, 255, 255)
+        assert _pixel_at(dual, 400, 350, 120) == (0, 0, 255, 255)
+        assert _pixel_at(dual, 400, 10, 120) == (0, 0, 0, 255)
+        assert _pixel_at(dual, 400, 390, 120) == (0, 0, 0, 255)
+
+        # 4) DisplayTransfer con dirección fuente fuera de rango -> CARONTE_RES_INVALID_ADDRESS.
+        struct.pack_into("<BB", mem, q_off, 0, 1)
+        struct.pack_into(
+            "<8I", mem, q_off + 0x20, 0x03, base + 0x999000, bottom_addr, (8 << 16) | 16, (8 << 16) | 16, 1 << 8, 0, 0
+        )
+        struct.pack_into("<I", mem, ipc_off, 0x000C0000)
+        cpu.r[0] = gsp_handle
+        svc(0x32)
+        assert (mem.raw[q_off + 2] & 0x80) != 0
+        assert struct.unpack_from("<I", mem, q_off + 4)[0] == 0xE0E01BF5
+    finally:
+        lib.harness_shutdown()
+
+
 

@@ -452,17 +452,29 @@ uint32_t caronte_pica_on_gx_command(
 
     case CARONTE_GX_CMD_DISPLAY_TRANSFER:
         if (pica->callbacks.on_display_transfer) {
-            return pica->callbacks.on_display_transfer(
+            uint32_t res = pica->callbacks.on_display_transfer(
                 pica->callbacks.user_data, words, mem, mem_base, mem_size
             );
+            if (res == CARONTE_RES_OK && pica->gsp) {
+                return caronte_gsp_signal_interrupt(
+                    pica->gsp, mem, mem_base, mem_size, CARONTE_GSP_IRQ_PPF
+                );
+            }
+            return res;
         }
         return CARONTE_RES_NOT_IMPLEMENTED;
 
     case CARONTE_GX_CMD_TEXTURE_COPY:
         if (pica->callbacks.on_texture_copy) {
-            return pica->callbacks.on_texture_copy(
+            uint32_t res = pica->callbacks.on_texture_copy(
                 pica->callbacks.user_data, words, mem, mem_base, mem_size
             );
+            if (res == CARONTE_RES_OK && pica->gsp) {
+                return caronte_gsp_signal_interrupt(
+                    pica->gsp, mem, mem_base, mem_size, CARONTE_GSP_IRQ_PPF
+                );
+            }
+            return res;
         }
         return CARONTE_RES_NOT_IMPLEMENTED;
 

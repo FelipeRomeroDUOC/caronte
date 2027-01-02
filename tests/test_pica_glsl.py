@@ -242,6 +242,22 @@ def test_translates_vertex_shader_to_valid_glsl_es300() -> None:
     assert "gl_Position = o[0];" in glsl
     assert "void pica_fn_0000_0001()" in glsl
     assert "if (cmp_flag.x)" in glsl
+    assert "1.0 / 0.0" not in glsl
+    assert "0.0 / 0.0" not in glsl
+    assert "uintBitsToFloat(0x7F800000u)" in glsl
+    assert "uintBitsToFloat(0x7FC00000u)" in glsl
+
+    import shutil
+    import subprocess
+    import tempfile
+
+    validator = shutil.which("glslangValidator")
+    if validator:
+        with tempfile.NamedTemporaryFile(suffix=".vert", mode="w", encoding="utf-8") as tmp:
+            tmp.write(glsl)
+            tmp.flush()
+            res = subprocess.run([validator, tmp.name], capture_output=True, text=True)
+            assert res.returncode == 0, res.stdout + res.stderr
 
     # Geometry shader debe rechazarse explícitamente.
     gs_lib = parse_dvlb(_build_shader([0x2A << 26, 0x22 << 26], opdescs, shader_type=1))

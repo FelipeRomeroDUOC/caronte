@@ -33,6 +33,7 @@ static const char *kTevFragmentBody =
     "uniform vec2 u_tev_scale[6];\n"
     "uniform vec4 u_tev_buf_color;\n"
     "uniform uint u_tev_update_buf;\n"
+    "uniform uint u_alpha_test;\n"
     "out vec4 frag_color;\n"
     "\n"
     "vec4 tev_pick_src(uint id, vec4 prim, vec4 t0, vec4 t1, vec4 t2, vec4 pbuf, vec4 cst, vec4 prev) {\n"
@@ -97,9 +98,27 @@ static const char *kTevFragmentBody =
     "    return a;\n"
     "}\n"
     "\n"
+    "void caronte_check_alpha_test(float a) {\n"
+    "    if ((u_alpha_test & 1u) == 0u) return;\n"
+    "    uint fn = (u_alpha_test >> 4u) & 7u;\n"
+    "    uint ref_val = (u_alpha_test >> 8u) & 0xFFu;\n"
+    "    uint alpha_u8 = uint(clamp(a, 0.0, 1.0) * 255.0 + 0.5);\n"
+    "    bool pass = true;\n"
+    "    if (fn == 0u) pass = false;\n"
+    "    else if (fn == 1u) pass = true;\n"
+    "    else if (fn == 2u) pass = (alpha_u8 == ref_val);\n"
+    "    else if (fn == 3u) pass = (alpha_u8 != ref_val);\n"
+    "    else if (fn == 4u) pass = (alpha_u8 < ref_val);\n"
+    "    else if (fn == 5u) pass = (alpha_u8 <= ref_val);\n"
+    "    else if (fn == 6u) pass = (alpha_u8 > ref_val);\n"
+    "    else if (fn == 7u) pass = (alpha_u8 >= ref_val);\n"
+    "    if (!pass) discard;\n"
+    "}\n"
+    "\n"
     "void main() {\n"
     "    vec4 prim = caronte_primary_color();\n"
     "    if (u_tev_enabled == 0) {\n"
+    "        caronte_check_alpha_test(prim.a);\n"
     "        frag_color = prim;\n"
     "        return;\n"
     "    }\n"
@@ -141,6 +160,7 @@ static const char *kTevFragmentBody =
     "        }\n"
     "        prev = next_prev;\n"
     "    }\n"
+    "    caronte_check_alpha_test(prev.a);\n"
     "    frag_color = prev;\n"
     "}\n";
 
@@ -241,6 +261,71 @@ uint64_t caronte_gles_hash_words(const uint32_t *words, uint32_t count) {
     return h;
 }
 
+static const char *kBlitVertShader =
+    "#version 300 es\n"
+    "precision highp float;\n"
+    "out vec2 v_uv;\n"
+    "void main() {\n"
+    "    vec2 pos[4] = vec2[4](\n"
+    "        vec2(-1.0, -1.0),\n"
+    "        vec2( 1.0, -1.0),\n"
+    "        vec2(-1.0,  1.0),\n"
+    "        vec2( 1.0,  1.0)\n"
+    "    );\n"
+    "    vec2 uv[4] = vec2[4](\n"
+    "        vec2(0.0, 0.0),\n"
+    "        vec2(1.0, 0.0),\n"
+    "        vec2(0.0, 1.0),\n"
+    "        vec2(1.0, 1.0)\n"
+    "    );\n"
+    "    gl_Position = vec4(pos[gl_VertexID], 0.0, 1.0);\n"
+    "    v_uv = uv[gl_VertexID];\n"
+    "}\n";
+
+static const char *kBlitFragShader =
+    "#version 300 es\n"
+    "precision highp float;\n"
+    "in vec2 v_uv;\n"
+    "uniform sampler2D u_screen_tex;\n"
+    "out vec4 frag_color;\n"
+    "void main() {\n"
+    "    frag_color = texture(u_screen_tex, v_uv);\n"
+    "}\n";
+
+static int gles_init_blit_program(CaronteGles *gles) {
+    GLuint vs = gles_compile_shader(gles, GL_VERTEX_SHADER, kBlitVertShader);
+    if (vs == 0u) {
+        return 0;
+    }
+    GLuint fs = gles_compile_shader(gles, GL_FRAGMENT_SHADER, kBlitFragShader);
+    if (fs == 0u) {
+        glDeleteShader(vs);
+        return 0;
+    }
+    GLuint prog = glCreateProgram();
+    if (prog == 0u) {
+        glDeleteShader(vs);
+        glDeleteShader(fs);
+        return 0;
+    }
+    glAttachShader(prog, vs);
+    glAttachShader(prog, fs);
+    glLinkProgram(prog);
+    glDeleteShader(vs);
+    glDeleteShader(fs);
+
+    GLint linked = GL_FALSE;
+    glGetProgramiv(prog, GL_LINK_STATUS, &linked);
+    if (linked != GL_TRUE) {
+        glDeleteProgram(prog);
+        gles_set_error(gles, "Error al enlazar shader interno de blit");
+        return 0;
+    }
+    gles->blit_program = prog;
+    gles->blit_loc_tex = glGetUniformLocation(prog, "u_screen_tex");
+    return 1;
+}
+
 int caronte_gles_init(CaronteGles *gles, uint32_t width, uint32_t height) {
     if (!gles) {
         return 0;
@@ -248,11 +333,18 @@ int caronte_gles_init(CaronteGles *gles, uint32_t width, uint32_t height) {
     memset(gles, 0, sizeof(*gles));
     gles->width = width ? width : CARONTE_GLES_DEFAULT_WIDTH;
     gles->height = height ? height : CARONTE_GLES_DEFAULT_HEIGHT;
+    gles->screen_width[CARONTE_SCREEN_TOP] = CARONTE_GLES_DEFAULT_WIDTH;
+    gles->screen_height[CARONTE_SCREEN_TOP] = CARONTE_GLES_DEFAULT_HEIGHT;
+    gles->screen_width[CARONTE_SCREEN_BOTTOM] = CARONTE_GLES_BOTTOM_WIDTH;
+    gles->screen_height[CARONTE_SCREEN_BOTTOM] = CARONTE_GLES_BOTTOM_HEIGHT;
     gles->active_program = -1;
+    gles->blit_loc_tex = -1;
 
     glGenFramebuffers(1, &gles->fbo);
+    glGenFramebuffers(1, &gles->screen_read_fbo);
     glGenTextures(1, &gles->color_tex);
     glGenTextures((GLsizei)CARONTE_GLES_MAX_TEX_UNITS, gles->tex_units);
+    glGenTextures((GLsizei)CARONTE_GLES_NUM_SCREENS, gles->screen_tex);
     glGenTextures(1, &gles->fallback_tex);
     glGenRenderbuffers(1, &gles->depth_rbo);
     glGenVertexArrays(1, &gles->vao);
@@ -260,10 +352,20 @@ int caronte_gles_init(CaronteGles *gles, uint32_t width, uint32_t height) {
     glGenBuffers(1, &gles->ebo);
 
     static const uint8_t kWhitePixel[4] = {255u, 255u, 255u, 255u};
+    static const uint8_t kBlackPixel[4] = {0u, 0u, 0u, 255u};
     glBindTexture(GL_TEXTURE_2D, gles->fallback_tex);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, kWhitePixel);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+
+    for (uint32_t s = 0u; s < CARONTE_GLES_NUM_SCREENS; ++s) {
+        glBindTexture(GL_TEXTURE_2D, gles->screen_tex[s]);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, kBlackPixel);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    }
 
     glBindTexture(GL_TEXTURE_2D, gles->color_tex);
     glTexImage2D(
@@ -295,8 +397,12 @@ int caronte_gles_init(CaronteGles *gles, uint32_t width, uint32_t height) {
     );
 
     GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
-    if (status != GL_FRAMEBUFFER_COMPLETE) {
-        snprintf(gles->last_error, sizeof(gles->last_error), "FBO incompleto: 0x%X", (unsigned)status);
+    if (status != GL_FRAMEBUFFER_COMPLETE || !gles_init_blit_program(gles)) {
+        if (status != GL_FRAMEBUFFER_COMPLETE) {
+            snprintf(
+                gles->last_error, sizeof(gles->last_error), "FBO incompleto: 0x%X", (unsigned)status
+            );
+        }
         caronte_gles_destroy(gles);
         return 0;
     }
@@ -318,6 +424,10 @@ void caronte_gles_destroy(CaronteGles *gles) {
             gles->programs[i].used = 0u;
         }
     }
+    if (gles->blit_program) {
+        glDeleteProgram(gles->blit_program);
+        gles->blit_program = 0u;
+    }
     if (gles->ebo) {
         glDeleteBuffers(1, &gles->ebo);
         gles->ebo = 0u;
@@ -336,11 +446,17 @@ void caronte_gles_destroy(CaronteGles *gles) {
         glDeleteTextures(1, &gles->fallback_tex);
         gles->fallback_tex = 0u;
     }
+    glDeleteTextures((GLsizei)CARONTE_GLES_NUM_SCREENS, gles->screen_tex);
+    memset(gles->screen_tex, 0, sizeof(gles->screen_tex));
     glDeleteTextures((GLsizei)CARONTE_GLES_MAX_TEX_UNITS, gles->tex_units);
     memset(gles->tex_units, 0, sizeof(gles->tex_units));
     if (gles->color_tex) {
         glDeleteTextures(1, &gles->color_tex);
         gles->color_tex = 0u;
+    }
+    if (gles->screen_read_fbo) {
+        glDeleteFramebuffers(1, &gles->screen_read_fbo);
+        gles->screen_read_fbo = 0u;
     }
     if (gles->fbo) {
         glDeleteFramebuffers(1, &gles->fbo);
@@ -451,6 +567,7 @@ int caronte_gles_register_program(
     entry->loc_tev_scale = glGetUniformLocation(prog, "u_tev_scale");
     entry->loc_tev_buf_color = glGetUniformLocation(prog, "u_tev_buf_color");
     entry->loc_tev_update_buf = glGetUniformLocation(prog, "u_tev_update_buf");
+    entry->loc_alpha_test = glGetUniformLocation(prog, "u_alpha_test");
     entry->used = 1u;
     gles->active_program = slot;
     if (out_program_id) {
@@ -472,6 +589,8 @@ void caronte_gles_clear(CaronteGles *gles, float r, float g, float b, float a) {
         return;
     }
     glBindFramebuffer(GL_FRAMEBUFFER, gles->fbo);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glDepthMask(GL_TRUE);
     glClearColor(r, g, b, a);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 }
@@ -665,6 +784,9 @@ static void gles_bind_textures(
 }
 
 static void gles_upload_tev_state(const CarontePica *pica, const CaronteGlesProgram *prog) {
+    if (prog->loc_alpha_test >= 0) {
+        glUniform1ui(prog->loc_alpha_test, pica->regs[CARONTE_PICA_REG_FRAGOP_ALPHA_TEST]);
+    }
     if (prog->loc_tev_enabled < 0) {
         return;
     }
@@ -740,6 +862,81 @@ static void gles_upload_tev_state(const CarontePica *pica, const CaronteGlesProg
     }
 }
 
+static GLenum gles_compare_func(uint32_t fn) {
+    switch (fn & 0x7u) {
+    case 0u:
+        return GL_NEVER;
+    case 1u:
+        return GL_ALWAYS;
+    case 2u:
+        return GL_EQUAL;
+    case 3u:
+        return GL_NOTEQUAL;
+    case 4u:
+        return GL_LESS;
+    case 5u:
+        return GL_LEQUAL;
+    case 6u:
+        return GL_GREATER;
+    case 7u:
+    default:
+        return GL_GEQUAL;
+    }
+}
+
+static GLenum gles_blend_equation(uint32_t eq) {
+    switch (eq & 0xFu) {
+    case 1u:
+        return GL_FUNC_SUBTRACT;
+    case 2u:
+        return GL_FUNC_REVERSE_SUBTRACT;
+    case 3u:
+        return GL_MIN;
+    case 4u:
+        return GL_MAX;
+    case 0u:
+    default:
+        return GL_FUNC_ADD;
+    }
+}
+
+static GLenum gles_blend_factor(uint32_t f) {
+    switch (f & 0xFu) {
+    case 0u:
+        return GL_ZERO;
+    case 1u:
+        return GL_ONE;
+    case 2u:
+        return GL_SRC_COLOR;
+    case 3u:
+        return GL_ONE_MINUS_SRC_COLOR;
+    case 4u:
+        return GL_DST_COLOR;
+    case 5u:
+        return GL_ONE_MINUS_DST_COLOR;
+    case 6u:
+        return GL_SRC_ALPHA;
+    case 7u:
+        return GL_ONE_MINUS_SRC_ALPHA;
+    case 8u:
+        return GL_DST_ALPHA;
+    case 9u:
+        return GL_ONE_MINUS_DST_ALPHA;
+    case 10u:
+        return GL_CONSTANT_COLOR;
+    case 11u:
+        return GL_ONE_MINUS_CONSTANT_COLOR;
+    case 12u:
+        return GL_CONSTANT_ALPHA;
+    case 13u:
+        return GL_ONE_MINUS_CONSTANT_ALPHA;
+    case 14u:
+        return GL_SRC_ALPHA_SATURATE;
+    default:
+        return GL_ONE;
+    }
+}
+
 static void gles_apply_pipeline_state(const CaronteGles *gles, const CarontePica *pica) {
     float half_w = caronte_pica_float24_to_f32(pica->regs[CARONTE_PICA_REG_VIEWPORT_WIDTH]);
     float half_h = caronte_pica_float24_to_f32(pica->regs[CARONTE_PICA_REG_VIEWPORT_HEIGHT]);
@@ -763,6 +960,55 @@ static void gles_apply_pipeline_state(const CaronteGles *gles, const CarontePica
         glCullFace(GL_BACK);
     } else {
         glDisable(GL_CULL_FACE);
+    }
+
+    uint32_t color_op = pica->regs[CARONTE_PICA_REG_COLOR_OPERATION];
+    if ((color_op >> 8) & 1u) {
+        uint32_t bf = pica->regs[CARONTE_PICA_REG_BLEND_FUNC];
+        uint32_t bc = pica->regs[CARONTE_PICA_REG_BLEND_COLOR];
+        glEnable(GL_BLEND);
+        glBlendEquationSeparate(
+            gles_blend_equation(bf & 0xFu),
+            gles_blend_equation((bf >> 8) & 0xFu)
+        );
+        glBlendFuncSeparate(
+            gles_blend_factor((bf >> 16) & 0xFu),
+            gles_blend_factor((bf >> 20) & 0xFu),
+            gles_blend_factor((bf >> 24) & 0xFu),
+            gles_blend_factor((bf >> 28) & 0xFu)
+        );
+        glBlendColor(
+            (float)(bc & 0xFFu) / 255.0f,
+            (float)((bc >> 8) & 0xFFu) / 255.0f,
+            (float)((bc >> 16) & 0xFFu) / 255.0f,
+            (float)((bc >> 24) & 0xFFu) / 255.0f
+        );
+    } else {
+        glDisable(GL_BLEND);
+    }
+
+    /* Si el juego nunca escribió DEPTH_COLOR_MASK (valor 0), mantenemos la
+     * escritura de color abierta y depth desactivado para draws simples.
+     */
+    uint32_t dcm = pica->regs[CARONTE_PICA_REG_DEPTH_COLOR_MASK];
+    if (dcm == 0u) {
+        glDisable(GL_DEPTH_TEST);
+        glDepthMask(GL_TRUE);
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    } else {
+        if (dcm & 1u) {
+            glEnable(GL_DEPTH_TEST);
+            glDepthFunc(gles_compare_func((dcm >> 4) & 7u));
+        } else {
+            glDisable(GL_DEPTH_TEST);
+        }
+        glDepthMask(((dcm >> 12) & 1u) ? GL_TRUE : GL_FALSE);
+        glColorMask(
+            ((dcm >> 8) & 1u) ? GL_TRUE : GL_FALSE,
+            ((dcm >> 9) & 1u) ? GL_TRUE : GL_FALSE,
+            ((dcm >> 10) & 1u) ? GL_TRUE : GL_FALSE,
+            ((dcm >> 11) & 1u) ? GL_TRUE : GL_FALSE
+        );
     }
 }
 
@@ -917,6 +1163,9 @@ static void gles_draw_common(
             glDrawArrays(mode, 0, (GLsizei)num_vertices);
         }
         gles->draws_executed += 1u;
+        gles->last_colorbuf_addr =
+            (pica->regs[CARONTE_PICA_REG_COLORBUFFER_LOC] & 0x1FFFFFFFu) << 3;
+        gles->has_drawn_fbo = 1u;
     }
 
     for (uint32_t attr = 0u; attr < 16u; ++attr) {
@@ -925,6 +1174,317 @@ static void gles_draw_common(
         }
     }
     glBindVertexArray(0u);
+}
+
+static int gles_ensure_scratch(CaronteGles *gles, uint32_t bytes) {
+    if (gles->tex_decode_cap >= bytes) {
+        return 1;
+    }
+    uint8_t *grown = (uint8_t *)realloc(gles->tex_decode_buf, bytes);
+    if (!grown) {
+        gles_set_error(gles, "Sin memoria para buffer temporal de transferencia");
+        return 0;
+    }
+    gles->tex_decode_buf = grown;
+    gles->tex_decode_cap = bytes;
+    return 1;
+}
+
+static void gles_flip_rgba_rows(uint8_t *rgba, uint32_t width, uint32_t height) {
+    uint32_t row_bytes = width * 4u;
+    for (uint32_t y = 0u; y < height / 2u; ++y) {
+        uint8_t *top = rgba + y * row_bytes;
+        uint8_t *bot = rgba + (height - 1u - y) * row_bytes;
+        for (uint32_t i = 0u; i < row_bytes; ++i) {
+            uint8_t tmp = top[i];
+            top[i] = bot[i];
+            bot[i] = tmp;
+        }
+    }
+}
+
+static uint8_t gles_expand5(uint32_t v) {
+    return (uint8_t)((v << 3) | (v >> 2));
+}
+
+static uint8_t gles_expand6(uint32_t v) {
+    return (uint8_t)((v << 2) | (v >> 4));
+}
+
+static uint8_t gles_expand4(uint32_t v) {
+    return (uint8_t)((v << 4) | v);
+}
+
+static int gles_decode_linear_pixels(
+    const uint8_t *src,
+    uint32_t in_fmt,
+    uint32_t width,
+    uint32_t height,
+    uint8_t *rgba_out
+) {
+    uint32_t count = width * height;
+    for (uint32_t i = 0u; i < count; ++i) {
+        uint8_t *dst = rgba_out + i * 4u;
+        switch (in_fmt) {
+        case 0u: /* RGBA8 (ABGR en 3DS) */
+            dst[0] = src[i * 4u + 3u];
+            dst[1] = src[i * 4u + 2u];
+            dst[2] = src[i * 4u + 1u];
+            dst[3] = src[i * 4u + 0u];
+            break;
+        case 1u: /* RGB8 (BGR en 3DS) */
+            dst[0] = src[i * 3u + 2u];
+            dst[1] = src[i * 3u + 1u];
+            dst[2] = src[i * 3u + 0u];
+            dst[3] = 255u;
+            break;
+        case 2u: { /* RGB565 */
+            uint16_t raw = (uint16_t)((uint16_t)src[i * 2u] | ((uint16_t)src[i * 2u + 1u] << 8));
+            dst[0] = gles_expand5((raw >> 11) & 0x1Fu);
+            dst[1] = gles_expand6((raw >> 5) & 0x3Fu);
+            dst[2] = gles_expand5(raw & 0x1Fu);
+            dst[3] = 255u;
+            break;
+        }
+        case 3u: { /* RGB5A1 */
+            uint16_t raw = (uint16_t)((uint16_t)src[i * 2u] | ((uint16_t)src[i * 2u + 1u] << 8));
+            dst[0] = gles_expand5((raw >> 11) & 0x1Fu);
+            dst[1] = gles_expand5((raw >> 6) & 0x1Fu);
+            dst[2] = gles_expand5((raw >> 1) & 0x1Fu);
+            dst[3] = (raw & 1u) ? 255u : 0u;
+            break;
+        }
+        case 4u: { /* RGBA4 */
+            uint16_t raw = (uint16_t)((uint16_t)src[i * 2u] | ((uint16_t)src[i * 2u + 1u] << 8));
+            dst[0] = gles_expand4((raw >> 12) & 0xFu);
+            dst[1] = gles_expand4((raw >> 8) & 0xFu);
+            dst[2] = gles_expand4((raw >> 4) & 0xFu);
+            dst[3] = gles_expand4(raw & 0xFu);
+            break;
+        }
+        default:
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static uint32_t gles_on_display_transfer(
+    void *user_data,
+    const uint32_t words[8],
+    uint8_t *mem,
+    uint32_t mem_base,
+    uint32_t mem_size
+) {
+    CaronteGles *gles = (CaronteGles *)user_data;
+    if (!gles || !words || gles->fbo == 0u) {
+        return CARONTE_RES_INVALID_ADDRESS;
+    }
+
+    uint32_t in_addr = words[1];
+    uint32_t out_addr = words[2];
+    uint32_t in_w = words[3] & 0xFFFFu;
+    uint32_t in_h = (words[3] >> 16) & 0xFFFFu;
+    uint32_t out_w = words[4] & 0xFFFFu;
+    uint32_t out_h = (words[4] >> 16) & 0xFFFFu;
+    uint32_t flags = words[5];
+
+    uint32_t screen_id = CARONTE_SCREEN_TOP;
+    if (gles->screen_fb_addr[CARONTE_SCREEN_BOTTOM] != 0u
+        && out_addr == gles->screen_fb_addr[CARONTE_SCREEN_BOTTOM]) {
+        screen_id = CARONTE_SCREEN_BOTTOM;
+    } else if (gles->screen_fb_addr[CARONTE_SCREEN_TOP] != 0u
+        && out_addr == gles->screen_fb_addr[CARONTE_SCREEN_TOP]) {
+        screen_id = CARONTE_SCREEN_TOP;
+    } else if (out_w == CARONTE_GLES_BOTTOM_WIDTH || out_h == CARONTE_GLES_BOTTOM_WIDTH) {
+        screen_id = CARONTE_SCREEN_BOTTOM;
+    }
+
+    uint32_t w = in_w ? in_w : gles->screen_width[screen_id];
+    uint32_t h = in_h ? in_h : gles->screen_height[screen_id];
+    int from_fbo = gles->has_drawn_fbo
+        && ((gles->last_colorbuf_addr != 0u && in_addr == gles->last_colorbuf_addr) || in_addr == 0u);
+
+    if (from_fbo) {
+        w = gles->width;
+        h = gles->height;
+        uint32_t dst_bytes = w * h * 4u;
+        if (!gles_ensure_scratch(gles, dst_bytes)) {
+            return CARONTE_RES_OUT_OF_MEMORY;
+        }
+        if (!caronte_gles_read_pixels(gles, gles->tex_decode_buf, dst_bytes)) {
+            return CARONTE_RES_INVALID_ADDRESS;
+        }
+    } else {
+        if (w == 0u || h == 0u || w > 1024u || h > 1024u || !mem) {
+            return CARONTE_RES_INVALID_ADDRESS;
+        }
+        uint32_t in_fmt = (flags >> 8) & 0x7u;
+        uint32_t tiled = (flags >> 1) & 1u;
+        uint32_t dst_bytes = w * h * 4u;
+        if (!gles_ensure_scratch(gles, dst_bytes)) {
+            return CARONTE_RES_OUT_OF_MEMORY;
+        }
+
+        if (tiled) {
+            static const CarontePicaTexFormat kFmtMap[5] = {
+                CARONTE_PICA_TEX_RGBA8,
+                CARONTE_PICA_TEX_RGB8,
+                CARONTE_PICA_TEX_RGB565,
+                CARONTE_PICA_TEX_RGBA5551,
+                CARONTE_PICA_TEX_RGBA4
+            };
+            if (in_fmt >= 5u) {
+                return CARONTE_RES_NOT_IMPLEMENTED;
+            }
+            CarontePicaTexFormat tex_fmt = kFmtMap[in_fmt];
+            uint32_t src_bytes = caronte_pica_tex_byte_size(tex_fmt, w, h);
+            if (src_bytes == 0u || !gles_range_valid(mem_base, mem_size, in_addr, src_bytes)) {
+                gles_set_error(gles, "DisplayTransfer tiled fuera de rango");
+                return CARONTE_RES_INVALID_ADDRESS;
+            }
+            const uint8_t *src_ptr = mem + (in_addr - mem_base);
+            if (!caronte_pica_tex_decode_rgba8(
+                    src_ptr, src_bytes, tex_fmt, w, h, gles->tex_decode_buf, dst_bytes
+                )) {
+                return CARONTE_RES_INVALID_ADDRESS;
+            }
+        } else {
+            uint32_t bpp = 0u;
+            if (in_fmt == 0u) {
+                bpp = 4u;
+            } else if (in_fmt == 1u) {
+                bpp = 3u;
+            } else if (in_fmt <= 4u) {
+                bpp = 2u;
+            } else {
+                return CARONTE_RES_NOT_IMPLEMENTED;
+            }
+            uint32_t src_bytes = w * h * bpp;
+            if (!gles_range_valid(mem_base, mem_size, in_addr, src_bytes)) {
+                gles_set_error(gles, "DisplayTransfer lineal fuera de rango");
+                return CARONTE_RES_INVALID_ADDRESS;
+            }
+            const uint8_t *src_ptr = mem + (in_addr - mem_base);
+            if (!gles_decode_linear_pixels(src_ptr, in_fmt, w, h, gles->tex_decode_buf)) {
+                return CARONTE_RES_NOT_IMPLEMENTED;
+            }
+        }
+    }
+
+    if (flags & 1u) {
+        gles_flip_rgba_rows(gles->tex_decode_buf, w, h);
+    }
+
+    glBindTexture(GL_TEXTURE_2D, gles->screen_tex[screen_id]);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glTexImage2D(
+        GL_TEXTURE_2D,
+        0,
+        GL_RGBA8,
+        (GLsizei)w,
+        (GLsizei)h,
+        0,
+        GL_RGBA,
+        GL_UNSIGNED_BYTE,
+        gles->tex_decode_buf
+    );
+    gles->screen_width[screen_id] = w;
+    gles->screen_height[screen_id] = h;
+    gles->display_transfers += 1u;
+    return CARONTE_RES_OK;
+}
+
+void caronte_gles_set_screen_addrs(CaronteGles *gles, uint32_t top_addr, uint32_t bottom_addr) {
+    if (!gles) {
+        return;
+    }
+    gles->screen_fb_addr[CARONTE_SCREEN_TOP] = top_addr;
+    gles->screen_fb_addr[CARONTE_SCREEN_BOTTOM] = bottom_addr;
+}
+
+int caronte_gles_read_screen_pixels(
+    CaronteGles *gles,
+    CaronteScreenId screen,
+    uint8_t *rgba_out,
+    uint32_t out_size
+) {
+    if (!gles || !rgba_out || (uint32_t)screen >= CARONTE_GLES_NUM_SCREENS
+        || gles->screen_read_fbo == 0u) {
+        return 0;
+    }
+    uint32_t w = gles->screen_width[screen];
+    uint32_t h = gles->screen_height[screen];
+    uint64_t needed = (uint64_t)w * (uint64_t)h * 4ull;
+    if (w == 0u || h == 0u || (uint64_t)out_size < needed) {
+        gles_set_error(gles, "Buffer destino insuficiente para read_screen_pixels");
+        return 0;
+    }
+
+    glBindFramebuffer(GL_FRAMEBUFFER, gles->screen_read_fbo);
+    glFramebufferTexture2D(
+        GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, gles->screen_tex[screen], 0
+    );
+    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+        glBindFramebuffer(GL_FRAMEBUFFER, gles->fbo);
+        return 0;
+    }
+    glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    glReadPixels(0, 0, (GLsizei)w, (GLsizei)h, GL_RGBA, GL_UNSIGNED_BYTE, rgba_out);
+    glBindFramebuffer(GL_FRAMEBUFFER, gles->fbo);
+    return 1;
+}
+
+int caronte_gles_present_dual_screen(
+    CaronteGles *gles,
+    GLuint dst_fbo,
+    uint32_t dst_width,
+    uint32_t dst_height
+) {
+    if (!gles || gles->blit_program == 0u || dst_width == 0u || dst_height == 0u) {
+        return 0;
+    }
+
+    /* Lienzo lógico de 3DS: superior 400x240 arriba + inferior 320x240 centrada abajo (400x480). */
+    float scale_x = (float)dst_width / 400.0f;
+    float scale_y = (float)dst_height / 480.0f;
+    float scale = (scale_x < scale_y) ? scale_x : scale_y;
+
+    GLsizei top_w = (GLsizei)(400.0f * scale + 0.5f);
+    GLsizei top_h = (GLsizei)(240.0f * scale + 0.5f);
+    GLsizei bot_w = (GLsizei)(320.0f * scale + 0.5f);
+    GLsizei bot_h = (GLsizei)(240.0f * scale + 0.5f);
+    GLint off_x = ((GLint)dst_width - top_w) / 2;
+    GLint off_y = ((GLint)dst_height - (top_h + bot_h)) / 2;
+    GLint bot_x = off_x + (top_w - bot_w) / 2;
+
+    glBindFramebuffer(GL_FRAMEBUFFER, dst_fbo);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_CULL_FACE);
+    glDisable(GL_BLEND);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glViewport(0, 0, (GLsizei)dst_width, (GLsizei)dst_height);
+    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+
+    glUseProgram(gles->blit_program);
+    glBindVertexArray(gles->vao);
+    glActiveTexture(GL_TEXTURE0);
+    if (gles->blit_loc_tex >= 0) {
+        glUniform1i(gles->blit_loc_tex, 0);
+    }
+
+    /* En OpenGL (0,0) está abajo a la izquierda: inferior en off_y, superior arriba en off_y + bot_h. */
+    glViewport(off_x, off_y + bot_h, top_w, top_h);
+    glBindTexture(GL_TEXTURE_2D, gles->screen_tex[CARONTE_SCREEN_TOP]);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+
+    glViewport(bot_x, off_y, bot_w, bot_h);
+    glBindTexture(GL_TEXTURE_2D, gles->screen_tex[CARONTE_SCREEN_BOTTOM]);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+
+    glBindVertexArray(0u);
+    return 1;
 }
 
 static void gles_on_draw_arrays(
@@ -952,4 +1512,5 @@ void caronte_gles_bind_pica(CaronteGles *gles, CarontePicaCallbacks *cbs) {
     cbs->user_data = gles;
     cbs->on_draw_arrays = gles_on_draw_arrays;
     cbs->on_draw_elements = gles_on_draw_elements;
+    cbs->on_display_transfer = gles_on_display_transfer;
 }

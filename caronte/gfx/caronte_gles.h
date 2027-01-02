@@ -17,11 +17,19 @@
 
 #define CARONTE_GLES_DEFAULT_WIDTH 400u
 #define CARONTE_GLES_DEFAULT_HEIGHT 240u
+#define CARONTE_GLES_BOTTOM_WIDTH 320u
+#define CARONTE_GLES_BOTTOM_HEIGHT 240u
 #define CARONTE_GLES_MAX_PROGRAMS 64u
 #define CARONTE_GLES_MAX_ATTR_BUFS 12u
 #define CARONTE_GLES_MAX_TEX_UNITS 3u
 #define CARONTE_GLES_TEV_STAGES 6u
+#define CARONTE_GLES_NUM_SCREENS 2u
 #define CARONTE_GLES_ERROR_MAX 512u
+
+typedef enum {
+    CARONTE_SCREEN_TOP = 0,
+    CARONTE_SCREEN_BOTTOM = 1
+} CaronteScreenId;
 
 typedef struct {
     uint64_t code_hash;
@@ -37,6 +45,7 @@ typedef struct {
     GLint loc_tev_scale;
     GLint loc_tev_buf_color;
     GLint loc_tev_update_buf;
+    GLint loc_alpha_test;
     uint8_t used;
 } CaronteGlesProgram;
 
@@ -51,12 +60,22 @@ typedef struct {
     GLuint ebo;
     GLuint tex_units[CARONTE_GLES_MAX_TEX_UNITS];
     GLuint fallback_tex;
+    GLuint screen_tex[CARONTE_GLES_NUM_SCREENS];
+    GLuint screen_read_fbo;
+    uint32_t screen_width[CARONTE_GLES_NUM_SCREENS];
+    uint32_t screen_height[CARONTE_GLES_NUM_SCREENS];
+    uint32_t screen_fb_addr[CARONTE_GLES_NUM_SCREENS];
+    GLuint blit_program;
+    GLint blit_loc_tex;
+    uint32_t last_colorbuf_addr;
+    uint8_t has_drawn_fbo;
     uint8_t *tex_decode_buf;
     uint32_t tex_decode_cap;
     CaronteGlesProgram programs[CARONTE_GLES_MAX_PROGRAMS];
     int32_t active_program;
     uint32_t draws_executed;
     uint32_t dropped_draws;
+    uint32_t display_transfers;
     char last_error[CARONTE_GLES_ERROR_MAX];
 } CaronteGles;
 
@@ -81,7 +100,24 @@ int caronte_gles_select_program(CaronteGles *gles, uint32_t program_id);
 void caronte_gles_clear(CaronteGles *gles, float r, float g, float b, float a);
 int caronte_gles_read_pixels(CaronteGles *gles, uint8_t *rgba_out, uint32_t out_size);
 
-/* Conecta los callbacks de dibujo de PICA200 directamente a este renderer. */
+/* Configura las direcciones destino de DisplayTransfer para pantalla superior/inferior. */
+void caronte_gles_set_screen_addrs(CaronteGles *gles, uint32_t top_addr, uint32_t bottom_addr);
+int caronte_gles_read_screen_pixels(
+    CaronteGles *gles,
+    CaronteScreenId screen,
+    uint8_t *rgba_out,
+    uint32_t out_size
+);
+
+/* Compone pantalla superior (400:240) e inferior centrada (320:240) sobre dst_fbo. */
+int caronte_gles_present_dual_screen(
+    CaronteGles *gles,
+    GLuint dst_fbo,
+    uint32_t dst_width,
+    uint32_t dst_height
+);
+
+/* Conecta los callbacks de dibujo y DisplayTransfer de PICA200 a este renderer. */
 void caronte_gles_bind_pica(CaronteGles *gles, CarontePicaCallbacks *cbs);
 
 /* Hash FNV-1a estable para emparejar binarios VSH cargados con shaders GLSL. */
